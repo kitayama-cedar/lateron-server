@@ -92,7 +92,7 @@ export async function createQrLogin(
       throw new Error('扫码验证地址异常。');
     const verificationUri =
       clientId === extensionClientId
-        ? new URL('https://whispera.ink/extension-authorize')
+        ? new URL('https://app.whispera.ink/extension-authorize')
         : expected;
     verificationUri.searchParams.set('user_code', generated.user_code);
     return {

@@ -8,6 +8,7 @@ import 'package:crdt_lf_sqlite/crdt_lf_sqlite.dart';
 import 'package:folinel_crdt/folinel_crdt.dart';
 import 'package:http/http.dart' as http;
 
+import 'article_admin.dart';
 import 'article_bodies.dart';
 import 'database.dart';
 import 'document_queue.dart';
@@ -37,13 +38,21 @@ String? _syncClientId(HttpRequest request) {
 /// 官方 CRDT HTTP + SSE 服务端：
 /// /push 和 /pull 负责数据同步，/events 通过 SSE 推送轻量更新通知。
 class CrdtServer {
-  CrdtServer._(this._backend, this._store, this._sse, this._http, this._client);
+  CrdtServer._(
+    this._backend,
+    this._store,
+    this._sse,
+    this._http,
+    this._client,
+    this._articleAdmin,
+  );
 
   final CRDTSqlite _backend;
   final DocumentStore _store;
   final SseHub _sse;
   final HttpServer _http;
   final http.Client? _client;
+  final ArticleAdmin _articleAdmin;
   Timer? _bodyGc;
   final _uploads = <(String, String), SyncAssembly>{};
   final _expiry = <(String, String), Timer>{};
@@ -103,6 +112,7 @@ class CrdtServer {
     required Uri authUri,
     int port = 8790,
     Authorize? authorize,
+    String? articleAdminSecret,
     Duration authCacheTtl = _defaultAuthCacheTtl,
     int maxCachedDocuments = 64,
     int maxCachedBytes = 96 * 1024 * 1024,
@@ -173,7 +183,11 @@ class CrdtServer {
         InternetAddress.loopbackIPv4,
         port,
       );
-      final server = CrdtServer._(backend, store, sse, listener, client);
+      final admin = ArticleAdmin(
+        path,
+        articleAdminSecret ?? Platform.environment['ARTICLE_ADMIN_SECRET'],
+      );
+      final server = CrdtServer._(backend, store, sse, listener, client, admin);
       server._bodyGc = Timer.periodic(const Duration(hours: 6), (_) {
         try {
           store.bodies.collect(DateTime.now());
@@ -205,6 +219,10 @@ class CrdtServer {
       if (request.uri.hasQuery) {
         request.response.statusCode = HttpStatus.notFound;
         await request.response.close();
+        return;
+      }
+      if (path == '/internal/admin/articles') {
+        await _articleAdmin.handle(request);
         return;
       }
       if (path != '/api/v1/account/library/crdt/push' &&

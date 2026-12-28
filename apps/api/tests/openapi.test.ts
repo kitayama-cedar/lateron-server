@@ -65,7 +65,7 @@ describe('在线 OpenAPI 文档开关', () => {
       expect(fields).not.toHaveProperty('encryptedApiKey');
     }
   });
-  it('官网仅公开两个匿名 GET，管理读写声明 Bearer 和修订冲突', async () => {
+  it('官网公开三个匿名 GET，管理读写声明 Bearer 和修订冲突', async () => {
     const response = await createApp(undefined, { docsEnabled: true }).handle(
       new Request('http://localhost/docs/json'),
     );
@@ -84,6 +84,8 @@ describe('在线 OpenAPI 文档开关', () => {
           ?.data?.properties,
       ).toHaveProperty(field);
     }
+    expect(Object.keys(paths['/api/v1/site-notice'] ?? {})).toEqual(['get']);
+    expect(paths['/api/v1/site-notice']?.get?.security).toEqual([]);
     expect(paths['/api/v1/admin/site-settings']).toMatchObject({
       get: { security: [{ bearerAuth: [] }] },
       put: {
@@ -93,7 +95,7 @@ describe('在线 OpenAPI 文档开关', () => {
       },
     });
   });
-  it('CRDT 本人鉴权公开 Bearer、本人库身份和拒绝契约', async () => {
+  it('通用内容库公开 Bearer 与本人身份，旧 Dart 路由不再公开', async () => {
     const response = await createApp(undefined, { docsEnabled: true }).handle(
       new Request('http://localhost/docs/json'),
     );
@@ -107,8 +109,32 @@ describe('在线 OpenAPI 文档开关', () => {
       Object.keys(spec.paths).filter((path) =>
         path.startsWith('/api/v1/account/library'),
       ),
-    ).toEqual(['/api/v1/account/library/crdt-access']);
-    expect(spec.paths['/api/v1/account/library/crdt-access']).toMatchObject({
+    ).toEqual(
+      expect.arrayContaining(
+        [
+          'sync/access',
+          'sync/body/get',
+          'sync/body/put',
+          'sync/exchange',
+          'sync/events',
+        ].map((path) => `/api/v1/account/library/${path}`),
+      ),
+    );
+    expect(spec.paths['/api/v1/account/library/sync/events']).toMatchObject({
+      get: {
+        security: [{ bearerAuth: [] }],
+        responses: {
+          200: { content: { 'text/event-stream': expect.any(Object) } },
+        },
+      },
+    });
+    expect(spec.paths['/api/v1/account/library/crdt-access']).toBeUndefined();
+    expect(
+      Object.keys(spec.paths).some((path) =>
+        path.startsWith('/api/v1/account/library/crdt/'),
+      ),
+    ).toBe(false);
+    expect(spec.paths['/api/v1/account/library/sync/access']).toMatchObject({
       get: {
         security: [{ bearerAuth: [] }],
         responses: {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -203,4 +204,49 @@ describe('上游流式生成优化', () => {
     const sentBody = post.mock.calls[0]?.[2] as Record<string, unknown>;
     expect(sentBody.max_tokens).toBe(16);
   });
+});
+
+describe('分块优化保持完整输出不变', () => {
+  // 摘要取自优化前的完整分块 JSON，覆盖文本、ID、顺序和重叠而非仅比较长度。
+  const cases = [
+    [
+      '边界短句',
+      '甲。'.repeat(1499),
+      '706ca3e1194659bf75e5651e89818eec169404440929be0e77183808771266d8',
+    ],
+    [
+      '标题与段落',
+      `## 标题\n\n${'甲'.repeat(1492)}\n\n# 次章\n\n正文`,
+      '164bfa0600d7d83bbcf856c24d50be81d1d16ede68a7fb4d10d4e576cc6d65dc',
+    ],
+    [
+      '代码围栏',
+      `\`\`\`ts\n${'const a = "😀";\n'.repeat(120)}\`\`\`\n\n尾段`,
+      '28a8d22b28182b7bed0ae74f2428a24a67ad57e70246993ca8c8ea97ed5dd944',
+    ],
+    [
+      '空白换行',
+      '  短句。\t 下一句!\r\n\r\n😀 段落\r\n'.repeat(100),
+      'c99a3d80e79dca51f6fe36a7561af2d63cfb6dfa88b884f70980246e1dd1a65f',
+    ],
+    [
+      '代理项与长句',
+      `\ud800${'😀'.repeat(1501)}\udc00\n\n${'字'.repeat(1500)}`,
+      '7fc69c720479b86ec9dba3769d998db3ae357eeb55cfa667ca6c69f8b90f5a97',
+    ],
+    [
+      '单元拼接边界',
+      `${'字'.repeat(749)}\n\n${'文'.repeat(749)}\n\n${'尾'.repeat(300)}`,
+      '025aa25ea51d1de33f3c981397c4fe5bcb5d08a018776068cf6b2ec0c3f71237',
+    ],
+  ] as const;
+  for (const [name, body, expected] of cases) {
+    it(name, () => {
+      expect(
+        createHash('sha256')
+          .update(JSON.stringify(chunksFor(body)))
+          .digest('hex'),
+      ).toBe(expected);
+    });
+  }
 });

@@ -7,6 +7,7 @@ import {
   Coins,
   Layers,
   Files,
+  Megaphone,
 } from "lucide-react"
 import { useState, type FormEvent, type ReactNode } from "react"
 import { api } from "@/lib/api"
@@ -57,7 +58,9 @@ export function SiteSettingsPage() {
     event.preventDefault()
     if (!dirty || result.isFetching || result.error || draft) return
     const form = event.currentTarget
-    const invalid = form.querySelector<HTMLInputElement>("input:invalid")
+    const invalid = form.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+      "input:invalid, textarea:invalid, select:invalid"
+    )
     if (invalid) {
       setPricing(Boolean(invalid.closest("[data-pricing]")))
       invalid.closest("details")?.setAttribute("open", "")
@@ -70,7 +73,7 @@ export function SiteSettingsPage() {
     <>
       <PageHeading
         title="官网配置"
-        description="下载和定价一起发布。请使用公开的 HTTPS 链接或以 / 开头的站内路径。"
+        description="下载、定价和公告一起发布。请使用公开的 HTTPS 链接或以 / 开头的站内路径。"
         action={<Badge>修订 {revision}</Badge>}
       />
       <div className="mb-5 flex flex-wrap gap-2">
@@ -111,6 +114,7 @@ export function SiteSettingsPage() {
           <div hidden={!pricing} data-pricing>
             <PricingFields pricing={data.pricing} />
           </div>
+          <NoticeFields notice={data.notice} />
         </fieldset>
         <div className="sticky-action-bar">
           <span role="status" className="sticky-action-status">
@@ -146,7 +150,7 @@ export function SiteSettingsPage() {
         <ConfirmAction
           action={{
             title: "发布官网配置",
-            description: `将立即更新下载页和定价页。已配置 ${Object.keys(draft.releases.artifacts).length} 个下载入口、${[draft.pricing.pro, ...Object.values(draft.pricing.packs ?? {})].filter((item) => item?.checkoutUrl).length} 个支付入口。请确认这些链接可以公开访问。`,
+            description: `将更新下载、定价和公告。已配置 ${Object.keys(draft.releases.artifacts).length} 个下载入口、${[draft.pricing.pro, ...Object.values(draft.pricing.packs ?? {})].filter((item) => item?.checkoutUrl).length} 个购买入口；${draft.notice ? "发布公告（按起止时间生效）" : "不展示公告"}。请确认这些链接可以公开访问。`,
             label: "确认发布",
             run: async () => {
               const saved = await api<SiteSettings>(endpoint, {
@@ -423,7 +427,10 @@ function PricingFields({ pricing }: Pick<SiteSettings, "pricing">) {
           {packs.map(([key, title, price, points, unit]) => {
             const pack = pricing.packs?.[key]
             return (
-              <div key={key} className="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2 sm:p-5">
+              <div
+                key={key}
+                className="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2 sm:p-5"
+              >
                 <h3 className="col-span-full font-semibold">{title}</h3>
                 <Field label="售价">
                   <input
@@ -470,5 +477,102 @@ function PricingFields({ pricing }: Pick<SiteSettings, "pricing">) {
         </div>
       </Panel>
     </>
+  )
+}
+
+function NoticeFields({ notice }: Pick<SiteSettings, "notice">) {
+  const [enabled, setEnabled] = useState(Boolean(notice))
+  return (
+    <Panel
+      title="网站公告"
+      icon={<Megaphone size={18} />}
+      hint="起止时间留空则立即生效且不过期；更换公告 ID 可让已关闭的用户重新看到。"
+    >
+      <div className="grid gap-4 p-4 sm:p-5">
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            name="notice.enabled"
+            checked={enabled}
+            onChange={(event) => setEnabled(event.target.checked)}
+          />
+          发布公告
+        </label>
+        <fieldset disabled={!enabled} className="grid gap-4 sm:grid-cols-2">
+          <Field label="公告 ID">
+            <input
+              name="notice.id"
+              required
+              maxLength={80}
+              defaultValue={notice?.id}
+              placeholder="例如 maintenance-202701"
+            />
+          </Field>
+          <Field label="公告类型">
+            <select name="notice.tone" defaultValue={notice?.tone ?? "info"}>
+              <option value="info">信息</option>
+              <option value="promo">活动</option>
+              <option value="warning">提醒</option>
+            </select>
+          </Field>
+          <div className="col-span-full">
+            <Field label="公告内容">
+              <textarea
+                aria-label="公告内容"
+                name="notice.message"
+                required
+                maxLength={1000}
+                defaultValue={notice?.message}
+              />
+            </Field>
+          </div>
+          <Field label="公告徽标">
+            <input
+              name="notice.badge"
+              maxLength={32}
+              defaultValue={notice?.badge}
+            />
+          </Field>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              name="notice.dismissible"
+              defaultChecked={notice?.dismissible ?? true}
+            />
+            允许用户关闭
+          </label>
+          <Field label="公告按钮文字">
+            <input
+              name="notice.actionLabel"
+              maxLength={80}
+              defaultValue={notice?.actionLabel}
+            />
+          </Field>
+          <LinkField
+            name="notice.actionUrl"
+            label="公告按钮链接（与文字同时填写）"
+            value={notice?.actionUrl}
+          />
+          {(["startsAt", "endsAt"] as const).map((field) => (
+            <Field
+              key={field}
+              label={
+                field === "startsAt"
+                  ? "开始时间（本地时间）"
+                  : "结束时间（本地时间）"
+              }
+            >
+              <input
+                name={`notice.${field}`}
+                type="datetime-local"
+                step="0.001"
+                max="9999-12-31T23:59:59.999"
+                defaultValue={localDateTime(notice?.[field])}
+              />
+            </Field>
+          ))}
+        </fieldset>
+      </div>
+    </Panel>
   )
 }

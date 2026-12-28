@@ -21,7 +21,7 @@ const errors = {
   QR_LOGIN_EXPIRED: [410, '授权请求已过期，请在插件中重新发起登录。'],
   QR_LOGIN_CLAIMED: [403, '该请求已由其他账号查看，请重新发起登录。'],
   QR_LOGIN_DENIED: [403, '已拒绝此次插件登录。'],
-  QR_LOGIN_APPROVAL_INVALID: [403, '官网授权已失效，请重新发起登录。'],
+  QR_LOGIN_APPROVAL_INVALID: [403, '网页版授权已失效，请重新发起登录。'],
   QR_LOGIN_PROCESSED: [409, '请先查看授权请求；已处理的请求不能再次确认。'],
 } as const;
 const code = (value: string) => value.replace(/^QR_LOGIN_/, 'EXTENSION_LOGIN_');
@@ -79,7 +79,7 @@ const created = t.Object({
     }),
     userCode: t.String({ pattern: QR_USER_CODE_PATTERN }),
     verificationUri: t.String({
-      description: '固定官网授权页，仅携带公开 user_code，不接受自定义回调。',
+      description: '固定网页版授权页，仅携带公开 user_code，不接受自定义回调。',
     }),
     expiresAt: t.String({ format: 'date-time' }),
     expiresIn: t.Literal(300),
@@ -94,7 +94,7 @@ const reviewed = t.Object({
     expiresAt: t.String({ format: 'date-time' }),
   }),
 });
-const detail = { tags: ['插件官网授权'] };
+const detail = { tags: ['插件网页版授权'] };
 const accountDetail = { ...detail, security: [{ bearerAuth: [] }] };
 export const extensionLoginRoutes = new Elysia({ name: 'extension-login' })
   .post(
@@ -106,7 +106,7 @@ export const extensionLoginRoutes = new Elysia({ name: 'extension-login' })
         ...detail,
         operationId: 'createExtensionLogin',
         description:
-          '插件创建5分钟有效的官网授权请求，私有领取码只保留在插件中。复用授权创建限流与最多1000条有效请求上限；不接受客户端ID、账号、角色、scope或回调地址。',
+          '插件创建5分钟有效的网页版授权请求，私有领取码只保留在插件中。复用授权创建限流与最多1000条有效请求上限；不接受客户端ID、账号、角色、scope或回调地址。',
       },
     },
     () => response(() => createQrLogin(db, extensionClientId)),
@@ -120,7 +120,7 @@ export const extensionLoginRoutes = new Elysia({ name: 'extension-login' })
         ...detail,
         operationId: 'pollExtensionLogin',
         description:
-          '插件持私有码每5秒领取。官网明确批准后复核批准会话与账号状态，同事务消费请求并创建独立基础会话，提交后才返回Bearer。重放404；响应丢失需重新发起。',
+          '插件持私有码每5秒领取。网页版明确批准后复核批准会话与账号状态，同事务消费请求并创建独立基础会话，提交后才返回Bearer。重放404；响应丢失需重新发起。',
       },
     },
     ({ body }) => response(() => pollQrLogin(body, db, extensionClientId)),
@@ -134,7 +134,7 @@ export const extensionLoginRoutes = new Elysia({ name: 'extension-login' })
         ...accountDetail,
         operationId: 'reviewExtensionLogin',
         description:
-          '官网以有效本人Bearer查看请求，首次查看绑定当前账号。返回服务端确认的插件名称、状态与过期时间；不能自动批准或由其他账号接管。',
+          '网页版以有效本人Bearer查看请求，首次查看绑定当前账号。返回服务端确认的插件名称、状态与过期时间；不能自动批准或由其他账号接管。',
       },
     },
     ({ body, request }) =>
@@ -161,7 +161,7 @@ export const extensionLoginRoutes = new Elysia({ name: 'extension-login' })
         ...accountDetail,
         operationId: 'approveExtensionLogin',
         description:
-          '用户在官网明确允许后调用。必须先查看并绑定本人账号，批准会话与审计同事务；不返回官网或插件token。',
+          '用户在网页版明确允许后调用。必须先查看并绑定本人账号，批准会话与审计同事务；不返回网页版或插件token。',
       },
     },
     ({ body, request }) =>
@@ -188,7 +188,7 @@ export const extensionLoginRoutes = new Elysia({ name: 'extension-login' })
       detail: {
         ...accountDetail,
         operationId: 'denyExtensionLogin',
-        description: '官网明确拒绝已查看且属于本人的请求，插件不能领取会话。',
+        description: '网页版明确拒绝已查看且属于本人的请求，插件不能领取会话。',
       },
     },
     ({ body, request }) =>

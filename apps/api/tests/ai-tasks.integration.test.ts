@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
 import { join } from 'node:path';
+import { and, eq } from 'drizzle-orm';
 import { Elysia } from 'elysia';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { initializeSqliteDatabase } from '../src/db/sqlite/migrate';
@@ -17,6 +18,10 @@ import { AI_PROMPT_TASKS } from '../src/routes/ai-prompts';
 import { keys } from '../src/routes/ai-providers/service';
 import { indexLibraryArticle } from '../src/routes/vectors/service';
 import * as vectorTransport from '../src/routes/vectors/transport';
+import {
+  createLibraryArticle,
+  writeLibraryArticles,
+} from './fixtures/library-articles';
 
 const app = new Elysia().use(aiTaskRoutes);
 const route = 'http://localhost/api/v1/account/ai/tasks';
@@ -59,12 +64,16 @@ beforeEach(async () => {
   await initializeSqliteDatabase(file);
   store = await openSqliteStore(file);
   vi.spyOn(db, 'transaction').mockImplementation(store.transaction);
+  vi.spyOn(db, 'read').mockImplementation(store.read);
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockRejectedValue(new Error('隔离测试禁止真实 HTTP 请求。')),
+  );
   vi.spyOn(keys, 'open').mockReturnValue('synthetic-key');
   vi.spyOn(transport, 'postProviderJson').mockImplementation(async () =>
     upstream('好 🐈'),
   );
   vi.stubEnv('AI_MONTHLY_GIFT_UNITS', '1000');
-  vi.stubEnv('CRDT_LOOPBACK_URL', 'http://127.0.0.1:8790');
   await store.transaction(async (tx) => {
     const expiresAt = new Date(Date.now() + 60_000);
     for (const id of ['owner', 'free']) {
@@ -107,6 +116,8 @@ beforeEach(async () => {
       })),
     );
   });
+  await writeLibraryArticles(store, 'owner', 'v1');
+  await writeLibraryArticles(store, 'free', 'v1');
 });
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -117,8 +128,6 @@ afterEach(async () => {
 });
 
 it('校验原 Bearer／会员与严格任务契约，拒绝未授权证据读取及额外字段', async () => {
-  const fetcher = vi.fn();
-  vi.stubGlobal('fetch', fetcher);
   const article = {
     requestId: randomUUID(),
     task: 'article_qa',
@@ -142,13 +151,11 @@ it('校验原 Bearer／会员与严格任务契约，拒绝未授权证据读取
       error: { code: 'INVALID_REQUEST' },
     });
   }
-  expect(fetcher).not.toHaveBeenCalled();
+  expect(globalThis.fetch).not.toHaveBeenCalled();
   expect(transport.postProviderJson).not.toHaveBeenCalled();
 });
 
 it('用发布模板及固定模型生成并按非空白字符结算，重复 UUID 不重跑', async () => {
-  const fetcher = vi.fn();
-  vi.stubGlobal('fetch', fetcher);
   const body = summary();
   const res = await call(body);
   expect(res.status).toBe(200);
@@ -184,7 +191,7 @@ it('用发布模板及固定模型生成并按非空白字符结算，重复 UUI
     ).status,
   ).toBe(409);
   expect(transport.postProviderJson).toHaveBeenCalledTimes(1);
-  expect(fetcher).not.toHaveBeenCalled();
+  expect(globalThis.fetch).not.toHaveBeenCalled();
   const persisted = await store.transaction(async (tx) => ({
     requests: await tx.select().from(schema.aiWalletRequest),
     ledger: await tx.select().from(schema.aiWalletLedger),
@@ -203,30 +210,32 @@ it('用发布模板及固定模型生成并按非空白字符结算，重复 UUI
 });
 
 it('凭同一本人 Bearer 只读取选中文章，缺失文章不读正文或调用上游', async () => {
-  const fetcher = vi.fn(async (url: URL, init?: RequestInit) => {
-    expect(new Headers(init?.headers).get('authorization')).toBe(
-      'Bearer owner-token',
-    );
-    const body = JSON.parse(String(init?.body));
-    if (url.pathname.endsWith('/extension'))
-      return Response.json({
-        version: 'v',
-        articles: [
-          { entry: { id: 'a', title: '甲' }, content: { body_key: 'a-key' } },
-          { entry: { id: 'b', title: '乙' }, content: { body_key: 'b-key' } },
-        ],
-      });
-    expect(body).toEqual({ key: 'a-key' });
-    return Response.json({ key: 'a-key', markdown: '丙 丁' });
-  });
-  vi.stubGlobal('fetch', fetcher);
+  const selected = createLibraryArticle('a', '丙 丁', '甲');
+  const unselected = createLibraryArticle('b', '不应读取的正文', '乙');
+  await writeLibraryArticles(store, 'owner', 'v1', selected, unselected);
+  await writeLibraryArticles(
+    store,
+    'free',
+    'v1',
+    createLibraryArticle('a', '他人的正文'),
+  );
+  // 未选中文章缺正文也不能影响本人选中文章的读取。
+  await store.transaction((tx) =>
+    tx
+      .delete(schema.libraryBody)
+      .where(
+        and(
+          eq(schema.libraryBody.owner, 'owner'),
+          eq(schema.libraryBody.key, unselected.bodyKey),
+        ),
+      ),
+  );
   const article = {
     requestId: randomUUID(),
     task: 'article_summary',
     articleId: 'unknown',
   };
   expect((await call(article)).status).toBe(404);
-  expect(fetcher).toHaveBeenCalledTimes(1);
   expect(transport.postProviderJson).not.toHaveBeenCalled();
   const res = await call({ ...article, articleId: 'a' });
   expect(res.status).toBe(200);
@@ -234,13 +243,51 @@ it('凭同一本人 Bearer 只读取选中文章，缺失文章不读正文或�
   expect(events).toContain('"chargedUnits":5');
   expect(events).toContain('"limitedCoverage":false');
   expect(events).toContain('"articleId":"a"');
-  expect(
-    fetcher.mock.calls.filter(([url]) => url.pathname.endsWith('/body/get')),
-  ).toHaveLength(1);
+  expect(globalThis.fetch).not.toHaveBeenCalled();
   const payload = vi.mocked(transport.postProviderJson).mock.calls[0]?.[2];
   expect(JSON.stringify(payload)).toContain('丙 丁');
-  expect(JSON.stringify(payload)).not.toMatch(/乙|a-key|owner-token/);
+  expect(JSON.stringify(payload)).not.toMatch(/乙|他人的正文|owner-token/);
+  expect(JSON.stringify(payload)).not.toContain(selected.bodyKey);
 });
+
+it.each(['缺失', '哈希不匹配', '字节超限'])(
+  '本人 SQLite 正文%s时拒绝生成且不预留点数',
+  async (failure) => {
+    const sample = createLibraryArticle(
+      'a',
+      failure === '字节超限' ? '字'.repeat(333_334) : '原始证据',
+    );
+    await writeLibraryArticles(store, 'owner', 'v1', sample);
+    if (failure === '缺失') {
+      await store.transaction((tx) =>
+        tx
+          .delete(schema.libraryBody)
+          .where(eq(schema.libraryBody.owner, 'owner')),
+      );
+    } else if (failure === '哈希不匹配') {
+      await store.transaction((tx) =>
+        tx
+          .update(schema.libraryBody)
+          .set({ markdown: '与内容地址不匹配的证据' })
+          .where(eq(schema.libraryBody.owner, 'owner')),
+      );
+    }
+    const response = await call({
+      requestId: randomUUID(),
+      task: 'article_summary',
+      articleId: 'a',
+    });
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({
+      error: { code: 'AI_UNAVAILABLE' },
+    });
+    expect(transport.postProviderJson).not.toHaveBeenCalled();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(
+      await store.transaction((tx) => tx.select().from(schema.aiWalletRequest)),
+    ).toEqual([]);
+  },
+);
 
 it('余额不足不调供应商，上游半途失败全额释放', async () => {
   vi.stubEnv('AI_MONTHLY_GIFT_UNITS', '10');
@@ -291,23 +338,13 @@ it('全库任务使用本人向量索引，问题只扣一次，越界引用流�
         embedding: [1, ...Array<number>(1023).fill(0)],
       })),
     }));
-  const fetcher = vi.fn(async (url: URL, init?: RequestInit) => {
-    expect(new Headers(init?.headers).get('authorization')).toBe(
-      'Bearer owner-token',
-    );
-    const { key } = JSON.parse(String(init?.body));
-    if (url.pathname.endsWith('/extension'))
-      return Response.json({
-        version: 'v',
-        articles: [
-          { entry: { id: 'a', title: '甲' }, content: { body_key: 'a-key' } },
-          { entry: { id: 'b', title: '乙' }, content: { body_key: 'b-key' } },
-        ],
-      });
-    expect(key).toBe('a-key');
-    return Response.json({ key, markdown: '证据' });
-  });
-  vi.stubGlobal('fetch', fetcher);
+  await writeLibraryArticles(
+    store,
+    'owner',
+    'v1',
+    createLibraryArticle('a', '证据', '甲'),
+    createLibraryArticle('b', '未索引的正文', '乙'),
+  );
   await indexLibraryArticle('Bearer owner-token', 'a');
   const task = { task: 'library_qa', question: '事实？' };
   vi.mocked(transport.postProviderJson).mockResolvedValueOnce(
@@ -359,10 +396,7 @@ it('全库任务使用本人向量索引，问题只扣一次，越界引用流�
 
 it('全库无有效索引时明确返回无证据，不调用生成或收费', async () => {
   vi.stubEnv('AI_MONTHLY_GIFT_UNITS', '20000');
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(() => Response.json({ version: 'empty', articles: [] })),
-  );
+  await writeLibraryArticles(store, 'owner', 'empty');
   const response = await call({
     task: 'library_summary',
     requestId: randomUUID(),

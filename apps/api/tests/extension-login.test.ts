@@ -35,7 +35,7 @@ async function actor(role: 'user' | 'admin' | 'super_admin' = 'user') {
   await store.transaction(async (tx) => {
     await tx.insert(user).values({
       id: current.id,
-      name: '官网授权测试',
+      name: '网页版授权测试',
       email: `${current.id}@example.test`,
       emailVerified: true,
       role,
@@ -112,15 +112,15 @@ afterEach(async () => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-describe('浏览器插件仅官网授权登录', () => {
+describe('浏览器插件仅网页版授权登录', () => {
   it.each(['user', 'admin', 'super_admin'] as const)(
-    '%s 官网批准后创建独立会话，保留官网且不发布凭据到URL或审计',
+    '%s 网页版批准后创建独立会话，保留网页版且不发布凭据到URL或审计',
     async (role) => {
       const current = await actor(role);
       const code = await create();
       expect(code).toMatchObject({ interval: 5, expiresIn: 300 });
       expect(code.verificationUri).toBe(
-        `https://whispera.ink/extension-authorize?user_code=${code.userCode}`,
+        `https://app.whispera.ink/extension-authorize?user_code=${code.userCode}`,
       );
       expect(code.verificationUri).not.toContain(code.deviceCode);
       const inspected = await review(code, current.token);
@@ -233,7 +233,7 @@ describe('浏览器插件仅官网授权登录', () => {
       await store.transaction((tx) => tx.select().from(session)),
     ).toHaveLength(1);
   });
-  it('批准官网会话被撤销后禁止领取', async () => {
+  it('批准网页版会话被撤销后禁止领取', async () => {
     const current = await actor(),
       code = await create();
     await approve(code, current.token);
@@ -322,7 +322,7 @@ describe('浏览器插件仅官网授权登录', () => {
     expect(response.status).toBe(200);
     const { data } = (await response.json()) as { data: Code };
     expect(data.verificationUri).toMatch(
-      /^https:\/\/whispera\.ink\/extension-authorize\?user_code=/,
+      /^https:\/\/app\.whispera\.ink\/extension-authorize\?user_code=/,
     );
     const [row] = await store.transaction((tx) => tx.select().from(deviceCode));
     expect(row?.clientId).toBe('folinel-extension');

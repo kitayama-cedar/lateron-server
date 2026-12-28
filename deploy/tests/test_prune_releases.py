@@ -18,10 +18,12 @@ class ReleasesTest(unittest.TestCase):
             for i in range(6):
                 path = releases / f'release-{i}'
                 path.mkdir()
-                (path / prune.MARKER).write_text('folinel-release-v1\n')
+                marker = 'folinel-release-v1' if i % 2 else 'folinel-release-v2-bun-sync-v1'
+                (path / prune.MARKER).write_text(marker + '\n')
                 os.utime(path, (i + 1, i + 1))
             (root / 'current').symlink_to(releases / 'release-0')
             (releases / 'unknown').mkdir()
+            (releases / 'unknown' / prune.MARKER).write_text('unconfirmed-release\n')
             (releases / 'link').symlink_to(releases / 'release-1')
             self.assertEqual([p.name for p in prune.candidates(root, now=10 * 86400)], ['release-2', 'release-1'])
             self.assertEqual(prune.candidates(root, now=5 * 86400), [])

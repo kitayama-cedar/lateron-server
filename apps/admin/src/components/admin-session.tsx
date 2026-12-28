@@ -7,6 +7,7 @@ import { Dialog } from "radix-ui"
 import { lazy, Suspense, useEffect, useState } from "react"
 import {
   Users,
+  Newspaper,
   Ticket,
   Globe2,
   ScrollText,
@@ -43,6 +44,9 @@ import { ProviderSettingsPage } from "./provider-settings-page"
 import { AiUsagePage } from "./ai-usage-page"
 import { AiPromptsPage } from "./ai-prompts-page"
 import { AiWalletPage } from "./ai-wallet-page"
+const ArticlesPage = lazy(() =>
+  import("./articles-page").then((mod) => ({ default: mod.ArticlesPage }))
+)
 const MetricsPage = lazy(() =>
   import("./metrics-page").then((mod) => ({ default: mod.MetricsPage }))
 )
@@ -152,6 +156,7 @@ export function AdminSession() {
 
 type Page =
   | "users"
+  | "articles"
   | "codes"
   | "domains"
   | "audit"
@@ -183,6 +188,7 @@ const navGroups: readonly NavGroup[] = [
     label: "账号与治理",
     items: [
       { id: "users", label: "用户管理", icon: Users },
+      { id: "articles", label: "文章管理", icon: Newspaper },
       { id: "codes", label: "兑换码", icon: Ticket },
       { id: "domains", label: "邮箱域名", icon: Globe2 },
       { id: "audit", label: "操作审计", icon: ScrollText },
@@ -213,11 +219,14 @@ const navGroups: readonly NavGroup[] = [
 
 const pages: readonly NavItem[] = navGroups.flatMap((group) => group.items)
 
+function canOpen(page: Page, isSuper: boolean) {
+  return isSuper || page === "users" || page === "articles"
+}
+
 function currentPage(superAdmin: boolean): Page {
   const hash = location.hash.slice(1)
-  return superAdmin && pages.some((page) => page.id === hash)
-    ? (hash as Page)
-    : "users"
+  const selected = pages.find((page) => page.id === hash)
+  return selected && canOpen(selected.id, superAdmin) ? selected.id : "users"
 }
 
 function SidebarNavGroups({
@@ -232,8 +241,8 @@ function SidebarNavGroups({
   return (
     <nav aria-label="主导航">
       {navGroups.map((group) => {
-        const visibleItems = group.items.filter(
-          (item) => isSuper || item.id === "users"
+        const visibleItems = group.items.filter((item) =>
+          canOpen(item.id, isSuper)
         )
         if (visibleItems.length === 0) return null
         return (
@@ -412,6 +421,14 @@ function Workspace({ profile }: { profile: AdminProfile }) {
               <AiWalletPage />
             ) : page === "users" ? (
               <UsersPage profile={profile} />
+            ) : page === "articles" ? (
+              <Suspense
+                fallback={
+                  <QueryState pending error={null} retry={() => undefined} />
+                }
+              >
+                <ArticlesPage isSuper={isSuper} />
+              </Suspense>
             ) : page === "codes" ? (
               <CodesPage />
             ) : page === "domains" ? (

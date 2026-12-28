@@ -101,11 +101,11 @@ describe('删除设备及会话管理，保留基础认证', () => {
       user: { id: userId },
       session: { userId },
     });
-    expect((await request('/api/v1/account/library/crdt-access')).status).toBe(
+    expect((await request('/api/v1/account/library/sync/access')).status).toBe(
       200,
     );
     expect(
-      (await request('/api/v1/account/library/crdt-access', 'GET', '')).status,
+      (await request('/api/v1/account/library/sync/access', 'GET', '')).status,
     ).toBe(401);
   });
 
@@ -114,6 +114,19 @@ describe('删除设备及会话管理，保留基础认证', () => {
     expect((await request(path)).status).toBe(404);
     expect((await request(path, 'POST')).status).toBe(404);
     expect((await request(`${path}/stream`)).status).toBe(404);
+    for (const suffix of [
+      'crdt-access',
+      'crdt/push',
+      'crdt/pull',
+      'crdt/events',
+      'crdt/extension',
+      'crdt/body/put',
+      'crdt/body/get',
+    ]) {
+      const legacy = `/api/v1/account/library/${suffix}`;
+      expect((await request(legacy)).status).toBe(404);
+      expect((await request(legacy, 'POST')).status).toBe(404);
+    }
   });
 
   it('连续登录超过两次不受设备限额、不替换旧会话，退出只撤销当前会话', async () => {
@@ -134,12 +147,12 @@ describe('删除设备及会话管理，保留基础认证', () => {
       (await request('/api/auth/sign-out', 'POST', tokens[0], {})).status,
     ).toBe(200);
     expect(
-      (await request('/api/v1/account/library/crdt-access', 'GET', tokens[0]))
+      (await request('/api/v1/account/library/sync/access', 'GET', tokens[0]))
         .status,
     ).toBe(401);
     for (const bearer of tokens.slice(1))
       expect(
-        (await request('/api/v1/account/library/crdt-access', 'GET', bearer))
+        (await request('/api/v1/account/library/sync/access', 'GET', bearer))
           .status,
       ).toBe(200);
   });

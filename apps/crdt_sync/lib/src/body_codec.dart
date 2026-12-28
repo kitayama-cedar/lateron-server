@@ -82,6 +82,16 @@ String? decodeArticleBody(Object? stored) {
   }
 }
 
+/// 预览使用限额接收器，避免先完整解压再检查体积。
+void decodeCompressedBodyTo(Uint8List stored, Sink<List<int>> target) {
+  if (!_hasV1Header(stored)) {
+    throw const FormatException('不支持或损坏的正文压缩格式');
+  }
+  _zlibDecoder.decoder.startChunkedConversion(target)
+    ..add(Uint8List.sublistView(stored, _headerV1.length))
+    ..close();
+}
+
 bool _hasV1Header(Uint8List bytes) {
   if (bytes.length <= _headerV1.length) return false;
   for (var i = 0; i < _headerV1.length; i++) {

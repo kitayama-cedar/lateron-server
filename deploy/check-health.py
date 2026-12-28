@@ -3,8 +3,8 @@
 
 覆盖维度：
 1. Caddy 结构化 JSON 访问日志中的 429 / 502 / 5xx 统计（近 N 分钟窗口）
-2. crdt_sync 分钟级 crdt_metrics 日志中的 SSE 容量、429 拒绝增量与 SQLite 写延迟
-3. Caddy / API / CRDT 服务运行状态及 Caddy RSS 内存告警（600 / 850 MiB）
+2. Bun / API 与 Caddy 的进程资源和系统计数（新 SSE／写延迟指标尚未接入）
+3. Caddy / API 服务运行状态及 Caddy RSS 内存告警（600 / 850 MiB）
 4. 数据盘使用率（75% / 85%）与 SQLite 主库 / -wal 体积监控
 """
 import argparse
@@ -98,8 +98,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--window-seconds', type=int, default=DEFAULT_THRESHOLDS['window_seconds'])
     parser.add_argument('--caddy-log', default='/var/log/caddy/folinel-access.log')
-    parser.add_argument('--data-dir', default='/var/lib/folinel-crdt')
-    parser.add_argument('--library-db', default='/var/lib/folinel-crdt/library.sqlite')
+    parser.add_argument('--data-dir', default='/var/lib/folinel')
+    parser.add_argument('--library-db', default=None, help='可选的独立库观测路径；统一部署不使用')
     parser.add_argument('--account-db', default='/var/lib/folinel/folinel.sqlite')
     parser.add_argument('--state-file', default='/var/lib/folinel-monitor/state.json')
     parser.add_argument('--counters-file', default='/var/lib/folinel-monitor/counters.json')
@@ -112,10 +112,11 @@ def main():
 
     now = time.time()
     caddy_log = read_caddy_log_window(args.caddy_log, args.window_seconds, now=now)
-    crdt_metrics = read_crdt_metrics_journal('lateron-crdt.service', args.window_seconds)
+    # 不再读取已退役 Dart unit 的指标；缺少新同步指标不是零负载测量。
+    crdt_metrics = {'samples': 0}
     services = {
         unit: inspect_unit(unit)
-        for unit in ('caddy.service', 'lateron.service', 'lateron-crdt.service')
+        for unit in ('caddy.service', 'lateron.service')
     }
     storage = inspect_storage(args.data_dir, args.library_db, args.account_db)
     prev_counters = load_state(args.counters_file)

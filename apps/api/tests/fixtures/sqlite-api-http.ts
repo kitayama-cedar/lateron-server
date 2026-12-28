@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import nodemailer from 'nodemailer';
 import { initializeSqliteDatabase } from '../../src/db/sqlite/migrate';
+import { closeLibraryEvents } from '../../src/routes/library/events';
 
 const directory = mkdtempSync(join(tmpdir(), 'folinel-sqlite-full-bun-test-'));
 process.env.SQLITE_DATABASE_PATH = join(directory, 'api.sqlite');
@@ -68,9 +69,117 @@ try {
   for (const path of [
     '/api/auth/get-session',
     '/api/v1/account/memberships',
-    '/api/v1/account/library/crdt-access',
+    '/api/v1/account/library/sync/access',
   ])
     assert.equal((await send(path, 'GET', undefined, token)).status, 200);
+  // 真实 Bun SSE：订阅与写入用不同客户端标识，不启动 Dart。
+  const syncUrl = `${origin}/api/v1/account/library/sync`;
+  const headers = {
+    authorization: `Bearer ${token}`,
+    'x-folinel-sync-version': '1',
+  };
+  const events = await fetch(`${syncUrl}/events`, {
+    headers: { ...headers, 'x-folinel-sync-client': crypto.randomUUID() },
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(events.status, 200);
+  const reader = events.body?.getReader();
+  assert.ok(reader);
+  const receive = async () => {
+    let frame = '';
+    while (!frame.includes('\n\n')) {
+      const chunk = await reader.read();
+      assert.ok(!chunk.done);
+      frame += new TextDecoder().decode(chunk.value);
+    }
+    assert.match(frame, /event: ?update\ndata: ?1\n\n/);
+  };
+  const exchange = async (data: object) => {
+    const result = await fetch(`${syncUrl}/exchange`, {
+      method: 'POST',
+      headers: {
+        ...headers,
+        'content-type': 'application/json',
+        'x-folinel-sync-client': crypto.randomUUID(),
+      },
+      body: JSON.stringify(data),
+    });
+    assert.equal(result.status, 200);
+    return (
+      (await result.json()) as {
+        data: { changed?: boolean; tags?: { id: string }[] };
+      }
+    ).data;
+  };
+  try {
+    await receive();
+    const operation = {
+      type: 'tagCreate',
+      id: crypto.randomUUID(),
+      name: '测试',
+      time: Date.now() * 1000,
+    };
+    assert.equal((await exchange({ operation })).changed, true);
+    await receive();
+    assert.equal(
+      (await exchange({ reader: true })).tags?.[0]?.id,
+      operation.id,
+    );
+  } finally {
+    await reader.cancel();
+  }
+  // 真实网络断开释放活动名额；资源保护只影响 SSE，不影响 HTTP 同步。
+  const streams: {
+    controller: AbortController;
+    reader: ReadableStreamDefaultReader<Uint8Array>;
+  }[] = [];
+  const connect = async () => {
+    const controller = new AbortController();
+    const response = await fetch(`${syncUrl}/events`, {
+      headers,
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body?.getReader();
+    assert.ok(reader);
+    assert.match(
+      new TextDecoder().decode((await reader.read()).value),
+      /event: ?update/,
+    );
+    return { controller, reader };
+  };
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  try {
+    for (let index = 0; index < 16; index++) streams.push(await connect());
+    const busy = await fetch(`${syncUrl}/events`, { headers });
+    assert.equal(busy.status, 429);
+    await busy.body?.cancel();
+    await exchange({ reader: true });
+    for (let index = 0; index < 3; index++) {
+      const disconnected = streams.shift();
+      assert.ok(disconnected);
+      await disconnected.reader.cancel();
+      disconnected.controller.abort();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      streams.push(await connect());
+    }
+  } finally {
+    for (const stream of streams) {
+      stream.controller.abort();
+      await stream.reader.cancel().catch(() => {});
+    }
+  }
+  for (const suffix of [
+    'crdt-access',
+    'crdt/pull',
+    'crdt/events',
+    'crdt/body/get',
+  ])
+    assert.equal(
+      (await send(`/api/v1/account/library/${suffix}`, 'GET', undefined, token))
+        .status,
+      404,
+    );
   // 手机通过扫码授权第二台桌面；真实 Bun HTTP 验证领取后可访问本人内容库。
   const requested = await send('/api/v1/auth/qr-login/requests', 'POST', {});
   assert.equal(requested.status, 200);
@@ -122,7 +231,7 @@ try {
   assert.equal(
     (
       await send(
-        '/api/v1/account/library/crdt-access',
+        '/api/v1/account/library/sync/access',
         'GET',
         undefined,
         desktopToken,
@@ -146,6 +255,7 @@ try {
     'Bun SQLite 完整入口、密码登录、账户查询、扫码授权、选库和退出通过。',
   );
 } finally {
+  closeLibraryEvents();
   await app?.stop(true);
   await runtime.closeDatabase();
   nodemailer.createTransport = originalTransport;

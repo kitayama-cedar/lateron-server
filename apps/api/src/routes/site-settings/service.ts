@@ -7,7 +7,7 @@ import {
 import type { SqliteTransaction } from '../../db/sqlite/client';
 import { db } from '../../db/sqlite/runtime';
 import { auditEvent, siteSettings } from '../../db/sqlite/schema';
-import { type SiteSettings, settingsModel } from './model';
+import { type SiteNotice, type SiteSettings, settingsModel } from './model';
 
 export async function readSettings(
   tx: SqliteTransaction,
@@ -17,6 +17,7 @@ export async function readSettings(
       revision: siteSettings.revision,
       releases: siteSettings.releases,
       pricing: siteSettings.pricing,
+      notice: siteSettings.notice,
     })
     .from(siteSettings)
     .limit(1);
@@ -31,7 +32,16 @@ export async function readSettings(
           artifacts: {},
         },
         pricing: {},
+        notice: null,
       };
+}
+
+// 每次读取重新检查时间；不把生效状态缓存，避免公告一直显示或永不生效。
+export function activeNotice(notice: SiteNotice | null, now = Date.now()) {
+  if (!notice) return null;
+  if (notice.startsAt && now < Date.parse(notice.startsAt)) return null;
+  if (notice.endsAt && now >= Date.parse(notice.endsAt)) return null;
+  return notice;
 }
 
 export async function manageSettings(

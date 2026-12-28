@@ -14,6 +14,11 @@ import {
   retrieveLibraryEvidence,
 } from '../src/routes/vectors/service';
 import * as transport from '../src/routes/vectors/transport';
+import {
+  createLibraryArticle as article,
+  type LibraryArticleFixture,
+  writeLibraryArticles,
+} from './fixtures/library-articles';
 
 let directory: string;
 let store: Awaited<ReturnType<typeof openSqliteStore>>;
@@ -50,13 +55,12 @@ function vector(index = 0, size = 4096) {
   return Array.from({ length: size }, (_, i) => (i === index ? 2 : 0));
 }
 const response = { data: [{ index: 0, embedding: vector() }] };
-type Article = { id: string; title: string; bodyKey: string; body: string };
-const libraries = new Map<string, { version: string; articles: Article[] }>();
-function article(id: string, body: string, bodyKey = `${id}-key`): Article {
-  return { id, body, bodyKey, title: `标题 ${id}` };
-}
-function library(user: string, version: string, ...articles: Article[]) {
-  libraries.set(user, { version, articles });
+function library(
+  user: string,
+  version: string,
+  ...articles: LibraryArticleFixture[]
+) {
+  return writeLibraryArticles(store, user, version, ...articles);
 }
 const index = (id: string, owner = 'root') =>
   call(`${path}/documents/${id}`, 'PUT', undefined, owner);
@@ -82,37 +86,11 @@ beforeEach(async () => {
   await initializeSqliteDatabase(file);
   store = await openSqliteStore(file);
   vi.spyOn(db, 'transaction').mockImplementation(store.transaction);
+  vi.spyOn(db, 'read').mockImplementation(store.read);
   vi.stubEnv('AI_MONTHLY_GIFT_UNITS', '100000');
-  libraries.clear();
-  library('root', 'v1');
-  library('other', 'v1');
-  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-    const url = new URL(String(input));
-    const bearer = new Headers(init?.headers).get('authorization');
-    const owner = bearer?.match(/^Bearer (.+)-test$/)?.[1];
-    const snapshot = libraries.get(owner ?? '');
-    expect(url.origin).toBe('http://127.0.0.1:8790');
-    expect(init?.redirect).toBe('error');
-    expect(new Headers(init?.headers).get('x-folinel-sync-version')).toBe('1');
-    if (!snapshot) return new Response(null, { status: 401 });
-    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
-    if (url.pathname.endsWith('/extension'))
-      return Response.json({
-        version: snapshot.version,
-        ...(body.version === snapshot.version
-          ? {}
-          : {
-              articles: snapshot.articles.map(({ id, title, bodyKey }) => ({
-                entry: { id, title },
-                content: { body_key: bodyKey },
-              })),
-            }),
-      });
-    const row = snapshot.articles.find(({ bodyKey }) => bodyKey === body.key);
-    return row
-      ? Response.json({ key: row.bodyKey, markdown: row.body })
-      : new Response(null, { status: 404 });
-  });
+  vi.spyOn(globalThis, 'fetch').mockRejectedValue(
+    new Error('隔离测试禁止真实 HTTP 请求。'),
+  );
   vi.spyOn(transport, 'postEmbeddings').mockImplementation(
     async (_url, _key, _model, input) => embeddings(input),
   );
@@ -139,6 +117,8 @@ beforeEach(async () => {
         .values({ userId: id, plan: 'pro_plus', expiresAt });
     }
   });
+  await library('root', 'v1');
+  await library('other', 'v1');
   app = createApp(undefined, { docsEnabled: false });
 });
 afterEach(async () => {
@@ -183,10 +163,10 @@ it('仅超管可编辑，密钥加密、原址留空复用、换址须重填，�
     expect((await call(config, 'PUT', edit)).status).toBe(422);
   }
 });
-it('只索引本人 CRDT 正文，主站失败切换，增量重试不重复收费', async () => {
+it('只索引本人 SQLite 正文，主站失败切换，增量重试不重复收费', async () => {
   await configure();
   const sample = article('doc', '甲 乙 😀');
-  library('root', 'v1', sample);
+  await library('root', 'v1', sample);
   const send = vi
     .mocked(transport.postEmbeddings)
     .mockRejectedValueOnce(new Error(secret));
@@ -214,11 +194,12 @@ it('只索引本人 CRDT 正文，主站失败切换，增量重试不重复收�
   ]);
   const fingerprint = (await storedIndex())[0]?.sourceVersion;
   expect(fingerprint).toMatch(/^[a-f0-9]{64}$/);
-  library('root', 'v2', sample, article('another', '另一篇'));
+  await library('root', 'v2', sample, article('another', '另一篇'));
   expect(await (await index('doc')).json()).toMatchObject({
     data: { indexed: 1, chargedUnits: 0 },
   });
   expect(send).toHaveBeenCalledTimes(2);
+  expect(globalThis.fetch).not.toHaveBeenCalled();
   expect((await storedIndex())[0]?.sourceVersion).toBe(fingerprint);
   expect(await walletRequests()).toMatchObject([
     { category: 'embedding_index', state: 'settled', inputUnits: 3 },
@@ -228,13 +209,13 @@ it('只索引本人 CRDT 正文，主站失败切换，增量重试不重复收�
 
 it('跨账号同 ID 隔离，检索与生成不重复扣 query，删除及正文更新立即不再返回旧索引', async () => {
   await configure();
-  library(
+  await library(
     'root',
     'v1',
     article('doc', '本人的证据'),
     article('unindexed', '不读取'),
   );
-  library('other', 'v1', article('doc', '其他人的证据'));
+  await library('other', 'v1', article('doc', '其他人的证据'));
   await index('doc');
   await index('doc', 'other');
   const response = await search('证 据', { articleId: 'doc' });
@@ -263,12 +244,12 @@ it('跨账号同 ID 隔离，检索与生成不重复扣 query，删除及正文
   ).toMatchObject({ chargedUnits: 0, evidence: [{ text: '本人的证据' }] });
   expect(await walletRequests()).toEqual(before);
   expect((await search('查询', { billing: 'generation' })).status).toBe(422);
-  library('root', 'v2', article('doc', '修改后的正文', 'new-key'));
+  await library('root', 'v2', article('doc', '修改后的正文'));
   expect(await (await search('查询')).json()).toMatchObject({
     data: { chargedUnits: 0, evidence: [] },
   });
   expect(await storedChunks()).toHaveLength(2);
-  library('root', 'v3');
+  await library('root', 'v3');
   expect(await (await search('查询')).json()).toMatchObject({
     data: { evidence: [] },
   });
@@ -289,7 +270,7 @@ it('跨账号同 ID 隔离，检索与生成不重复扣 query，删除及正文
 
 it('拒绝无权限、超余额、缺失正文和上游异常；失败释放共享钱包预留', async () => {
   await configure();
-  library('root', 'v1', article('doc', '测试'));
+  await library('root', 'v1', article('doc', '测试'));
   expect((await index('doc', 'manager')).status).toBe(403);
   expect((await index('doc', 'missing')).status).toBe(401);
   expect(globalThis.fetch).not.toHaveBeenCalled();
@@ -297,15 +278,12 @@ it('拒绝无权限、超余额、缺失正文和上游异常；失败释放共�
   expect((await index('doc')).status).toBe(402);
   expect(transport.postEmbeddings).not.toHaveBeenCalled();
   vi.stubEnv('AI_MONTHLY_GIFT_UNITS', '100000');
-  const missing = article('doc', '测试');
-  vi.mocked(globalThis.fetch).mockResolvedValueOnce(
-    Response.json({
-      version: 'v1',
-      articles: [{ entry: missing, content: { body_key: 'missing-key' } }],
-    }),
+  await store.transaction((tx) =>
+    tx.delete(t.libraryBody).where(eq(t.libraryBody.owner, 'root')),
   );
   expect((await index('doc')).status).toBe(503);
   expect(await walletRequests()).toHaveLength(0);
+  await library('root', 'v1', article('doc', '测试'));
   vi.mocked(transport.postEmbeddings)
     .mockResolvedValueOnce({ data: [{ index: 0, embedding: vector(0, 512) }] })
     .mockRejectedValueOnce(new Error(secret));
@@ -316,6 +294,55 @@ it('拒绝无权限、超余额、缺失正文和上游异常；失败释放共�
     { state: 'released', chargedGiftUnits: 0, chargedPurchasedUnits: 0 },
   ]);
   expect(await storedIndex()).toHaveLength(0);
+});
+
+it('SQLite 文章 JSON 损坏、字段不匹配或旧正文键不能成为有效证据', async () => {
+  await configure();
+  const sample = article('doc', '有效正文');
+  const entry = { id: sample.id, title: sample.title };
+  const content = { entry_id: sample.id, body_key: sample.bodyKey };
+  const invalidRows = [
+    { data: '{' },
+    { data: JSON.stringify({ entry: { ...entry, id: 'other' }, content }) },
+    { data: JSON.stringify({ entry: { ...entry, title: 123 }, content }) },
+    {
+      data: JSON.stringify({
+        entry,
+        content: { ...content, entry_id: 'other' },
+      }),
+    },
+    {
+      data: JSON.stringify({
+        entry,
+        content: { ...content, body_key: article('doc', '不同正文').bodyKey },
+      }),
+    },
+    {
+      bodyKey: 'legacy-key',
+      data: JSON.stringify({
+        entry,
+        content: { ...content, body_key: 'legacy-key' },
+      }),
+    },
+  ];
+  for (const invalid of invalidRows) {
+    await library('root', 'v1', sample);
+    await store.transaction((tx) =>
+      tx
+        .update(t.libraryArticle)
+        .set(invalid)
+        .where(eq(t.libraryArticle.owner, 'root')),
+    );
+    const result = await index('doc');
+    expect(result.status).toBe(503);
+    expect(await result.json()).toMatchObject({
+      error: { code: 'VECTOR_UNAVAILABLE' },
+    });
+  }
+  expect(transport.postEmbeddings).not.toHaveBeenCalled();
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+  expect(await walletRequests()).toEqual([]);
+  expect(await storedIndex()).toEqual([]);
 });
 
 it('测试只请求指定站点，使用固定文本，不占用会员额度', async () => {
@@ -335,11 +362,11 @@ it('测试只请求指定站点，使用固定文本，不占用会员额度', a
 
 it('上游等待不占数据库事务；版本变化或会话撤销不覆盖之前的索引', async () => {
   await configure();
-  library('root', 'v1', article('doc', '原文'));
+  await library('root', 'v1', article('doc', '原文'));
   expect((await index('doc')).status).toBe(200);
   const old = await storedIndex();
-  const update = article('doc', '新文章', 'next-key');
-  library('root', 'v2', update);
+  const update = article('doc', '新文章');
+  await library('root', 'v2', update);
   const enter = Promise.withResolvers<void>();
   const stall = Promise.withResolvers<unknown>();
   vi.mocked(transport.postEmbeddings).mockImplementationOnce(() => {
@@ -354,7 +381,7 @@ it('上游等待不占数据库事务；版本变化或会话撤销不覆盖之�
       'settled',
       'reserved',
     ]);
-    library('root', 'v3');
+    await library('root', 'v3');
   } finally {
     stall.resolve(response);
   }
@@ -362,7 +389,7 @@ it('上游等待不占数据库事务；版本变化或会话撤销不覆盖之�
     error: { code: 'VECTOR_SOURCE_CHANGED' },
   });
   expect(await storedIndex()).toEqual(old);
-  library('root', 'v4', update);
+  await library('root', 'v4', update);
   vi.mocked(transport.postEmbeddings).mockImplementationOnce(async () => {
     await store.transaction((tx) =>
       tx.delete(t.session).where(eq(t.session.userId, 'root')),
@@ -386,7 +413,7 @@ it('检索按相似度排序且 Unicode 证据预算有界；失败或取消释�
     '😀'.repeat(1500) +
     '丁'.repeat(1500) +
     '戊'.repeat(1500);
-  library('root', 'v1', article('doc', body));
+  await library('root', 'v1', article('doc', body));
   const send = vi.mocked(transport.postEmbeddings).mockResolvedValueOnce({
     data: [1, 0, 0, 0, 0].map((axis, index) => ({
       index,
@@ -440,7 +467,7 @@ it('检索按相似度排序且 Unicode 证据预算有界；失败或取消释�
 it('检索去重、同请求不重复收费，检索中删除的文章不返回证据', async () => {
   await configure();
   const sample = article('doc', '相'.repeat(3000));
-  library('root', 'v1', sample);
+  await library('root', 'v1', sample);
   expect((await index('doc')).status).toBe(200);
   const requestId = randomUUID();
   const query = (text: string) => search(text, { requestId, limit: 2 });
@@ -452,7 +479,7 @@ it('检索去重、同请求不重复收费，检索中删除的文章不返回�
   const send = vi.mocked(transport.postEmbeddings);
   expect(send).toHaveBeenCalledTimes(2);
   send.mockImplementationOnce(async () => {
-    library('root', 'v2');
+    await library('root', 'v2');
     return response;
   });
   const changed = await search('又一次');
@@ -474,7 +501,7 @@ it('检索去重、同请求不重复收费，检索中删除的文章不返回�
 it('索引取消只结算已确认的批次，不发布不完整索引', async () => {
   await configure();
   vi.stubEnv('AI_MONTHLY_GIFT_UNITS', '50000');
-  library('root', 'v1', article('doc', '字'.repeat(25000)));
+  await library('root', 'v1', article('doc', '字'.repeat(25000)));
   const firstBatch = {
     data: Array.from({ length: 12 }, (_, index) => ({
       index,
@@ -504,7 +531,7 @@ it('索引取消只结算已确认的批次，不发布不完整索引', async (
 
 it('鉴权失败自动暂停向量站点，记录用量并支持超管月度核账与文档级并发索引', async () => {
   await configure();
-  library(
+  await library(
     'root',
     'v1',
     article('doc-a', '文档甲正文'),
@@ -528,11 +555,11 @@ it('鉴权失败自动暂停向量站点，记录用量并支持超管月度核�
   const enterA = Promise.withResolvers<void>();
   const enterB = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  library(
+  await library(
     'root',
     'v2',
-    article('doc-a', '文档甲更新', 'doc-a-v2'),
-    article('doc-b', '文档乙更新', 'doc-b-v2'),
+    article('doc-a', '文档甲更新'),
+    article('doc-b', '文档乙更新'),
   );
   let inFlight = 0;
   send.mockImplementation(async (_url, _key, _model, input) => {

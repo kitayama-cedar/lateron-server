@@ -13,7 +13,7 @@ import { db } from '../src/db/sqlite/runtime';
 import * as tables from '../src/db/sqlite/schema';
 import { openSqliteStore } from '../src/db/sqlite/store';
 import * as smtp from '../src/email/smtp';
-import { syncDatabaseName } from '../src/routes/library/database-name';
+import { deriveLibraryId } from '../src/routes/library/library-id';
 import { codeCreationLimiter } from '../src/routes/memberships/access';
 
 function required<T>(value: T): NonNullable<T> {
@@ -178,6 +178,7 @@ describe('官网发布配置', () => {
   const admin = '/api/v1/admin/site-settings';
   const releases = '/api/v1/releases/latest';
   const pricing = '/api/v1/pricing';
+  const notice = '/api/v1/site-notice';
   const empty = {
     revision: 0,
     releases: {
@@ -187,9 +188,18 @@ describe('官网发布配置', () => {
       artifacts: {},
     },
     pricing: {},
+    notice: null,
   };
   const settings = {
     revision: 0,
+    notice: {
+      id: 'maintenance-1',
+      message: '服务维护公告',
+      tone: 'info',
+      dismissible: true,
+      actionLabel: '查看说明',
+      actionUrl: '/support',
+    },
     releases: {
       version: '1.0.0',
       publishedAt: '2026-12-20T00:00:00Z',
@@ -230,6 +240,7 @@ describe('官网发布配置', () => {
       data: empty.releases,
     });
     expect(await json(await request(pricing))).toEqual({ data: {} });
+    expect(await json(await request(notice))).toEqual({ data: null });
     expect(await json(await request(admin, owner))).toEqual({ data: empty });
     const saved = { ...settings, revision: 1 };
     expect(await json(await request(admin, owner, 'PUT', settings))).toEqual({
@@ -241,10 +252,16 @@ describe('官网发布配置', () => {
     expect(await json(await request(releases))).toEqual({
       data: settings.releases,
     });
+    expect(await json(await request(notice))).toEqual({
+      data: settings.notice,
+    });
     app = createApp(authHandler);
     expect(await json(await request(admin, owner))).toEqual({ data: saved });
     expect(await json(await request(releases))).toEqual({
       data: settings.releases,
+    });
+    expect(await json(await request(notice))).toEqual({
+      data: settings.notice,
     });
     expect(await rows('audit_event')).toMatchObject([
       {
@@ -255,6 +272,7 @@ describe('官网发布配置', () => {
     ]);
     await json(await request(admin, owner, 'PUT', { ...empty, revision: 1 }));
     expect(await json(await request(pricing))).toEqual({ data: {} });
+    expect(await json(await request(notice))).toEqual({ data: null });
     expect(await json(await request(releases))).toEqual({
       data: empty.releases,
     });
@@ -286,6 +304,19 @@ describe('官网发布配置', () => {
       { pricing: { packs: { small: { featured: 'false' } } } },
       { pricing: { packs: { xl: {} } } },
       { pricing: { free: { price: '  ' } } },
+      {
+        notice: {
+          ...settings.notice,
+          startsAt: '2027-01-02T00:00:00Z',
+          endsAt: '2027-01-01T00:00:00Z',
+        },
+      },
+      { notice: { ...settings.notice, endsAt: '2027-02-30T00:00:00Z' } },
+      { notice: { ...settings.notice, actionUrl: 'javascript:alert(1)' } },
+      { notice: { ...settings.notice, actionLabel: undefined } },
+      { notice: { ...settings.notice, message: ' ' } },
+      { notice: { ...settings.notice, tone: 'error' } },
+      { notice: { ...settings.notice, secret: '不能发布未知字段' } },
       { releases: { ...empty.releases, publishedAt: '2026-02-30T00:00:00Z' } },
       {
         releases: {
@@ -332,12 +363,40 @@ describe('官网发布配置', () => {
       data: settings.pricing,
     });
   });
+
+  it('公告在缓存期间按起止时间生效，不公开未来或已过期内容', async () => {
+    const owner = await seed('super_admin');
+    const start = new Date('2030-01-01T00:00:00Z').getTime();
+    const clock = vi.spyOn(Date, 'now');
+    const draft = {
+      ...settings,
+      notice: {
+        ...settings.notice,
+        startsAt: new Date(start).toISOString(),
+        endsAt: new Date(start + 60_000).toISOString(),
+      },
+    };
+    await json(await request(admin, owner, 'PUT', draft));
+    for (const [now, visible] of [
+      [start - 1, false],
+      [start, true],
+      [start + 59_999, true],
+      [start + 60_000, false],
+    ] as const) {
+      clock.mockReturnValue(now);
+      const response = await request(notice);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await json(response)).toEqual({
+        data: visible ? draft.notice : null,
+      });
+    }
+  });
 });
 
 describe('SQLite 全量 HTTP：认证、账户与权限', () => {
-  const crdtAccess = '/api/v1/account/library/crdt-access';
+  const crdtAccess = '/api/v1/account/library/sync/access';
   const ownerHeader = 'x-folinel-sync-owner';
-  it('CRDT 选库只返回当前 Bearer 的账号，忽略外部选库头和 Cookie', async () => {
+  it('通用选库只返回当前 Bearer 的账号，忽略外部选库头和 Cookie', async () => {
     const owner = await seed();
     const other = await seed('admin');
     for (const actor of [owner, other]) {
@@ -348,7 +407,10 @@ describe('SQLite 全量 HTTP：认证、账户与权限', () => {
       expect(response.headers.get(ownerHeader)).toBeNull();
       expect(response.headers.get('cache-control')).toBe('no-store');
       expect(await response.json()).toEqual({
-        data: { ownerId: actor.id, libraryId: syncDatabaseName(actor.id) },
+        data: {
+          ownerId: actor.id,
+          libraryId: deriveLibraryId(`browser-v1:${actor.id}`),
+        },
       });
     }
     const signed = await login(other);
@@ -381,7 +443,7 @@ describe('SQLite 全量 HTTP：认证、账户与权限', () => {
     expect(revoked.headers.get(ownerHeader)).toBeNull();
     expect((await request(crdtAccess, activeOther)).status).toBe(200);
   });
-  it('CRDT 拒绝停用账号及过期会话，失败时不返回选库头', async () => {
+  it('通用同步拒绝停用账号及过期会话，失败时不返回选库头', async () => {
     const banned = await seed('user', { banned: true });
     const unbound = await seed();
     await store.transaction((tx) =>

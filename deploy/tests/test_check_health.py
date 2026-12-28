@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 DEPLOY_DIR = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location(
@@ -23,11 +24,12 @@ def _healthy_inputs():
         'status5xx': 0,
         'parseErrors': 0,
     }
-    crdt = {
+    # 评估器的合成指标输入，不依赖已退役服务的日志或实际连接。
+    sync_metrics = {
         'samples': 5,
-        'sseActive': 500,
-        'sseMaxGlobal': 3500,
-        'sseRatio': round(500 / 3500, 4),
+        'sseActive': 128,
+        'sseMaxGlobal': 512,
+        'sseRatio': 0.25,
         'sseRejectedDelta': 0,
         'syncBusyDelta': 0,
         'dbWriteWindowCount': 120,
@@ -39,16 +41,13 @@ def _healthy_inputs():
     services = {
         'caddy.service': {'activeState': 'active', 'rssBytes': 120 * monitor.MIB},
         'lateron.service': {'activeState': 'active', 'rssBytes': 90 * monitor.MIB},
-        'lateron-crdt.service': {'activeState': 'active', 'rssBytes': 64 * monitor.MIB},
     }
     storage = {
         'diskUsedPercent': 35.0,
-        'libraryDbBytes': 1 * monitor.GIB,
-        'libraryWalBytes': 8 * monitor.MIB,
-        'accountDbBytes': 32 * monitor.MIB,
-        'accountWalBytes': 1 * monitor.MIB,
+        'accountDbBytes': 1 * monitor.GIB,
+        'accountWalBytes': 8 * monitor.MIB,
     }
-    return caddy_log, crdt, services, storage
+    return caddy_log, sync_metrics, services, storage
 
 
 class CheckHealthTests(unittest.TestCase):
@@ -79,13 +78,14 @@ class CheckHealthTests(unittest.TestCase):
         self.assertFalse(stats['present'])
         self.assertEqual(stats['total'], 0)
 
-    def test_parse_crdt_metrics_handles_restart_and_window_aggregation(self):
+    def test_legacy_metrics_parser_handles_restart_and_window_aggregation(self):
+        # 保留旧解析器的纯函数兼容测试，不代表生产仍采集 Dart 服务。
         lines = [
             'not-json-startup-line',
             json.dumps({
                 'event': 'crdt_metrics',
                 'sseActive': 200,
-                'sseMaxGlobal': 3500,
+                'sseMaxGlobal': 512,
                 'sseRejected': 10,
                 'syncBusy': 2,
                 'dbWriteWindowCount': 50,
@@ -97,7 +97,7 @@ class CheckHealthTests(unittest.TestCase):
             json.dumps({
                 'event': 'crdt_metrics',
                 'sseActive': 300,
-                'sseMaxGlobal': 3500,
+                'sseMaxGlobal': 512,
                 'sseRejected': 3,
                 'syncBusy': 5,
                 'dbWriteWindowCount': 80,
@@ -109,7 +109,7 @@ class CheckHealthTests(unittest.TestCase):
         parsed = monitor.parse_crdt_metrics_lines(lines)
         self.assertEqual(parsed['samples'], 2)
         self.assertEqual(parsed['sseActive'], 300)
-        self.assertEqual(parsed['sseMaxGlobal'], 3500)
+        self.assertEqual(parsed['sseMaxGlobal'], 512)
         self.assertEqual(parsed['sseRejectedDelta'], 3)
         self.assertEqual(parsed['syncBusyDelta'], 3)
         self.assertEqual(parsed['dbWriteWindowCount'], 130)
@@ -122,13 +122,56 @@ class CheckHealthTests(unittest.TestCase):
         self.assertEqual(level, 'ok')
         self.assertEqual(alerts, [])
 
+    def test_evaluate_health_single_bun_without_legacy_metrics_is_healthy(self):
+        caddy_log, _, services, storage = _healthy_inputs()
+        self.assertEqual(set(services), {'caddy.service', 'lateron.service'})
+        self.assertNotIn('libraryDbBytes', storage)
+        level, alerts = monitor.evaluate_health(caddy_log, {'samples': 0}, services, storage)
+        self.assertEqual((level, alerts), ('ok', []))
+
+    def test_main_only_inspects_caddy_bun_and_unified_database(self):
+        caddy_log, _, services, storage = _healthy_inputs()
+        telemetry = {name: {} for name in ('host', 'cpu', 'memory', 'diskIo', 'network', 'tcp', 'systemFd')}
+        with (
+            patch('sys.argv', ['check-health.py']),
+            patch.object(monitor, 'read_caddy_log_window', return_value=caddy_log),
+            patch.object(monitor, 'read_crdt_metrics_journal') as old_journal,
+            patch.object(monitor, 'inspect_unit', side_effect=lambda unit: services[unit]) as units,
+            patch.object(monitor, 'inspect_storage', return_value=storage) as files,
+            patch.object(monitor, 'collect_system_telemetry', return_value=(telemetry, {})),
+            patch.object(monitor, 'load_state', return_value={}),
+            patch.object(monitor, 'save_state'),
+            patch.object(monitor.alert_dispatch, 'load_runtime_alert_config', return_value=None),
+            patch.object(monitor.alert_dispatch, 'write_shared_status'),
+            patch.object(monitor, 'update_metrics_history', return_value={}),
+            patch('builtins.print'),
+        ):
+            with self.assertRaises(SystemExit) as exit_status:
+                monitor.main()
+            self.assertEqual(exit_status.exception.code, 0)
+            self.assertEqual([call.args[0] for call in units.call_args_list], ['caddy.service', 'lateron.service'])
+            files.assert_called_once_with('/var/lib/folinel', None, '/var/lib/folinel/folinel.sqlite')
+            old_journal.assert_not_called()
+
+    def test_unified_storage_does_not_double_count_or_probe_legacy_library(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / 'folinel.sqlite'
+            database.write_bytes(b'12345678')
+            Path(f'{database}-wal').write_bytes(b'123')
+            for library in (None, database):
+                result = monitor.inspect_storage(directory, library, database)
+                self.assertEqual(result['accountDbBytes'], 8)
+                self.assertEqual(result['accountWalBytes'], 3)
+                self.assertNotIn('libraryDbBytes', result)
+                self.assertNotIn('libraryWalBytes', result)
+
     def test_evaluate_health_429_502_and_sse_alerts(self):
-        caddy_log, crdt, services, storage = _healthy_inputs()
+        caddy_log, sync_metrics, services, storage = _healthy_inputs()
         caddy_log['status502'] = 1
         caddy_log['status429'] = 6
-        crdt['sseActive'] = 2900
-        crdt['sseRatio'] = round(2900 / 3500, 4)
-        level, alerts = monitor.evaluate_health(caddy_log, crdt, services, storage)
+        sync_metrics['sseActive'] = 430
+        sync_metrics['sseRatio'] = round(430 / 512, 4)
+        level, alerts = monitor.evaluate_health(caddy_log, sync_metrics, services, storage)
         self.assertEqual(level, 'warn')
         codes = {a['code']: a['level'] for a in alerts}
         self.assertEqual(codes['http_502_spike'], 'warn')
@@ -136,24 +179,23 @@ class CheckHealthTests(unittest.TestCase):
         self.assertEqual(codes['sse_capacity_high'], 'warn')
 
         caddy_log['status502'] = 5
-        crdt['sseRejectedDelta'] = 55
-        level, alerts = monitor.evaluate_health(caddy_log, crdt, services, storage)
+        sync_metrics['sseRejectedDelta'] = 55
+        level, alerts = monitor.evaluate_health(caddy_log, sync_metrics, services, storage)
         self.assertEqual(level, 'crit')
         codes = {a['code']: a['level'] for a in alerts}
         self.assertEqual(codes['http_502_spike'], 'crit')
         self.assertEqual(codes['http_429_spike'], 'crit')
 
     def test_evaluate_health_db_latency_caddy_rss_and_storage_alerts(self):
-        caddy_log, crdt, services, storage = _healthy_inputs()
-        crdt['dbWriteWindowP95Ms'] = 120.0
-        crdt['dbWriteWindowMaxMs'] = 1600.0
-        crdt['dbWriteWindowSlowCount'] = 5
+        caddy_log, sync_metrics, services, storage = _healthy_inputs()
+        sync_metrics['dbWriteWindowP95Ms'] = 120.0
+        sync_metrics['dbWriteWindowMaxMs'] = 1600.0
+        sync_metrics['dbWriteWindowSlowCount'] = 5
         services['caddy.service']['rssBytes'] = 860 * monitor.MIB
         storage['diskUsedPercent'] = 86.5
-        storage['libraryWalBytes'] = 300 * monitor.MIB
-        storage['libraryDbBytes'] = 25 * monitor.GIB
+        storage['accountWalBytes'] = 300 * monitor.MIB
 
-        level, alerts = monitor.evaluate_health(caddy_log, crdt, services, storage)
+        level, alerts = monitor.evaluate_health(caddy_log, sync_metrics, services, storage)
         self.assertEqual(level, 'crit')
         codes = {a['code']: a['level'] for a in alerts}
         self.assertEqual(codes['db_write_p95_high'], 'warn')
@@ -162,12 +204,11 @@ class CheckHealthTests(unittest.TestCase):
         self.assertEqual(codes['caddy_high_rss'], 'crit')
         self.assertEqual(codes['disk_usage_high'], 'crit')
         self.assertEqual(codes['sqlite_wal_large'], 'warn')
-        self.assertEqual(codes['library_db_large'], 'warn')
 
     def test_evaluate_health_inactive_service_is_critical(self):
-        caddy_log, crdt, services, storage = _healthy_inputs()
-        services['lateron-crdt.service']['activeState'] = 'failed'
-        level, alerts = monitor.evaluate_health(caddy_log, crdt, services, storage)
+        caddy_log, sync_metrics, services, storage = _healthy_inputs()
+        services['lateron.service']['activeState'] = 'failed'
+        level, alerts = monitor.evaluate_health(caddy_log, sync_metrics, services, storage)
         self.assertEqual(level, 'crit')
         self.assertTrue(any(a['code'] == 'service_inactive' for a in alerts))
 
@@ -204,8 +245,15 @@ class CheckHealthTests(unittest.TestCase):
         text = (DEPLOY_DIR / 'Caddyfile').read_text()
         prod, remainder = text.split('(folinel_api) {', 1)
         snippet, sites = remainder.split('api.whispera.ink {', 1)
+        for domain in ('app.whispera.ink', 'admin.whispera.ink', 'whispera.ink', 'www.whispera.ink'):
+            self.assertIn(f'\n{domain} {{', sites)
         # 隔离代理只使用 folinel_api 片段；生产日志定义必须先于第一次 import。
         self.assertNotIn('/var/log/caddy', snippet)
+        self.assertIn('reverse_proxy 127.0.0.1:8787', snippet)
+        self.assertNotIn('127.0.0.1:8790', snippet)
+        self.assertNotIn('/api/v1/account/library/crdt', snippet)
+        self.assertIn('not path /api/v1/account/library/sync/events', snippet)
+        self.assertIn('header Content-Type application/json*', snippet)
         self.assertIn('(folinel_access_log)', prod)
         self.assertIn('import folinel_access_log', sites)
         self.assertIn('/var/log/caddy/folinel-access.log', prod)

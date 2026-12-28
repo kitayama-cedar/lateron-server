@@ -1,4 +1,4 @@
-name: API、后台、CRDT 和部署验证
+name: API、后台、统一同步和部署验证
 
 on:
   push:
@@ -29,14 +29,6 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.4'
-      - uses: dart-lang/setup-dart@v1
-        with:
-          sdk: '3.14.3'
-      - name: 验证 CRDT 共享包和服务
-        run: |
-          for package in packages/folinel_crdt apps/crdt_sync; do
-            (cd "$package" && dart pub get --enforce-lockfile && dart analyze --fatal-infos && dart test)
-          done
       - run: python3 -m unittest discover -s deploy/tests
       - run: bash deploy/tests/test-release-guards.sh
       - run: bun install --frozen-lockfile
@@ -44,7 +36,7 @@ jobs:
       - run: bun run lint
       - run: bun run test
       - run: bun run api:generate
-      - name: 构建 API、后台和 Dart CLI 原生 bundle
+      - name: 构建 Bun API、后台和单服务发布包
         run: bash deploy/build-release.sh "$RUNNER_TEMP/folinel-release"
       - name: 在一次性 Ubuntu runner 验证 systemd 新装与已有库接管
         shell: bash
@@ -54,7 +46,8 @@ jobs:
           sudo mkdir -p /opt/folinel/releases
           sudo cp -a "$RUNNER_TEMP/folinel-release" "$release"
           cmp apps/api/.env.example "$release/apps/api/.env.example"
-          for excluded in apps/api/.env apps/api/.env.local apps/api/data apps/api/tests deploy/tests deploy/loadtest; do
+          test "$(cat "$release/.folinel-managed-release")" = folinel-release-v2-bun-sync-v1
+          for excluded in apps/api/.env apps/api/.env.local apps/api/data apps/api/tests apps/crdt_sync deploy/lateron-crdt.service deploy/tests deploy/loadtest; do
             test ! -e "$release/$excluded"
           done
           deploy() { sudo env "FOLINEL_RELEASE_DIR=$release" bash "$release/deploy/systemd.sh" "$1"; }
@@ -67,37 +60,59 @@ jobs:
           test "$before" = "$(sudo sha256sum /etc/folinel/api.env)"
           sudo sed -i \
             -e 's|^BETTER_AUTH_URL=.*|BETTER_AUTH_URL=https://api.folinel.test|' \
-            -e 's|^BETTER_AUTH_TRUSTED_ORIGINS=.*|BETTER_AUTH_TRUSTED_ORIGINS=https://admin.folinel.test|' /etc/folinel/api.env
+            -e 's|^BETTER_AUTH_TRUSTED_ORIGINS=.*|BETTER_AUTH_TRUSTED_ORIGINS=https://admin.folinel.test,https://app.folinel.test|' /etc/folinel/api.env
+          # 仅在一次性 runner 模拟已退役服务与旧数据；旧库不是新装／接管的前置条件。
+          sudo mkdir -p /var/lib/folinel-crdt
+          echo 'legacy-data-must-be-kept' | sudo tee /var/lib/folinel-crdt/library.sqlite >/dev/null
+          legacy_checksum=$(sudo sha256sum /var/lib/folinel-crdt/library.sqlite)
+          cat > "$RUNNER_TEMP/lateron-crdt.service" <<'EOF'
+          [Unit]
+          Description=CI legacy service stub (no Dart or business data)
+          [Service]
+          User=folinel
+          ExecStart=/usr/bin/sleep infinity
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          sudo install -m 0644 "$RUNNER_TEMP/lateron-crdt.service" /etc/systemd/system/
+          sudo systemctl daemon-reload
+          sudo systemctl enable --now lateron-crdt.service
           if deploy existing; then exit 1; fi
+          systemctl is-active --quiet lateron-crdt.service
           deploy new
-          for unit in lateron.service lateron-crdt.service; do
-            systemctl is-enabled --quiet "$unit"
-            test "$(ps -o user= -p "$(systemctl show -p MainPID --value "$unit")" | xargs)" = folinel
-          done
+          systemctl is-enabled --quiet lateron.service
+          systemctl is-active --quiet lateron.service
+          test "$(ps -o user= -p "$(systemctl show -p MainPID --value lateron.service)" | xargs)" = folinel
+          sudo test ! -e /etc/systemd/system/lateron-crdt.service
+          if systemctl is-active --quiet lateron-crdt.service; then exit 1; fi
+          if systemctl is-enabled --quiet lateron-crdt.service; then exit 1; fi
+          test "$legacy_checksum" = "$(sudo sha256sum /var/lib/folinel-crdt/library.sqlite)"
           sudo -u nobody test -r /opt/folinel/current/apps/admin/dist/index.html
           if deploy new; then exit 1; fi
           release=/opt/folinel/releases/ci-existing
           sudo cp -a "$RUNNER_TEMP/folinel-release" "$release"
-          pid=$(systemctl show -p MainPID --value lateron-crdt.service)
-          db=/var/lib/folinel-crdt/library.sqlite
+          pid=$(systemctl show -p MainPID --value lateron.service)
+          db=/var/lib/folinel/folinel.sqlite
           sudo mv "$db" "$db.hold"
           if deploy existing; then exit 1; fi
           sudo test ! -e "$db"
           sudo mv "$db.hold" "$db"
-          test "$pid" = "$(systemctl show -p MainPID --value lateron-crdt.service)"
+          test "$pid" = "$(systemctl show -p MainPID --value lateron.service)"
           deploy existing
           test "$(readlink -f /opt/folinel/current)" = "$release"
           curl -fsS http://127.0.0.1:8787/health
-          curl -fsS http://127.0.0.1:8790/health
-      - name: 通过本地 Caddy 验证官网、跳转、管理后台与 API
+          test "$legacy_checksum" = "$(sudo sha256sum /var/lib/folinel-crdt/library.sqlite)"
+          sudo test ! -e /etc/systemd/system/lateron-crdt.service
+      - name: 通过本地 Caddy 验证网页版、管理后台与 API
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y caddy
           python3 deploy/tests/proxy-smoke.py /opt/folinel/current
-          sudo install -d /srv/folinel/site
-          echo 'Folinel CI website' | sudo tee /srv/folinel/site/index.html >/dev/null
+          sudo install -d /srv/lateron/web/zh/checkout
+          echo 'Lateron Web' | sudo tee /srv/lateron/web/index.html >/dev/null
+          echo 'Checkout' | sudo tee /srv/lateron/web/zh/checkout/index.html >/dev/null
           export XDG_DATA_HOME="$RUNNER_TEMP/caddy-data" XDG_CONFIG_HOME="$RUNNER_TEMP/caddy-config"
           config="$RUNNER_TEMP/Caddyfile"
           cat > "$config" <<'EOF'
@@ -118,25 +133,36 @@ jobs:
             curl -sS --noproxy '*' --connect-to '::127.0.0.1:19443' \
               --cacert "$XDG_DATA_HOME/caddy/pki/authorities/local/root.crt" "$@"
           }
-          test "$(visit -f --retry 5 --retry-all-errors https://folinel.test/)" = 'Folinel CI website'
-          test "$(visit -o /dev/null -w '%{http_code} %{redirect_url}' 'https://www.folinel.test/read?q=1')" = '301 https://folinel.test/read?q=1'
+          test "$(visit -f --retry 5 --retry-all-errors https://app.folinel.test/)" = 'Lateron Web'
+          test "$(visit -f 'https://app.folinel.test/zh/checkout?plan=pro')" = 'Checkout'
+          test "$(visit -o /dev/null -w '%{http_code}' https://app.folinel.test/library)" = 404
           visit -f https://admin.folinel.test/ | cmp - /opt/folinel/current/apps/admin/dist/index.html
           visit -f https://api.folinel.test/health | grep -q '"status":"ok"'
-          visit -f https://folinel.test/health | grep -q '"status":"ok"'
+          visit -f https://app.folinel.test/health | grep -q '"status":"ok"'
           test "$(visit -o /dev/null -w '%{http_code}' https://admin.folinel.test/api/v1/admin/me)" = 401
           test "$(visit -o /dev/null -w '%{http_code}' https://admin.folinel.test/api/v1/admin/ai-prompts)" = 401
           test "$(visit -o /dev/null -w '%{http_code}' https://api.folinel.test/api/v1/account/ai/wallet)" = 401
-          test "$(visit -o /dev/null -w '%{http_code}' https://api.folinel.test/api/v1/account/sync-notifications)" = 404
-          for domain in api.folinel.test admin.folinel.test folinel.test; do
-            crdt="https://$domain/api/v1/account/library/crdt"
-            test "$(visit -o /dev/null -w '%{http_code}' "$crdt/events")" = 401
-            test "$(visit --json '{}' -o /dev/null -w '%{http_code}' "$crdt/pull")" = 401
-            test "$(visit --json '{}' -o /dev/null -w '%{http_code}' "$crdt/push")" = 401
+          key=p1:$(printf '%064d' 0)
+          for domain in api.folinel.test admin.folinel.test app.folinel.test folinel.test; do
+            sync="https://$domain/api/v1/account/library/sync"
+            test "$(visit -o /dev/null -w '%{http_code}' "$sync/access")" = 401
+            test "$(visit -H 'x-folinel-sync-version: 1' -o /dev/null -w '%{http_code}' "$sync/events")" = 401
+            test "$(visit -H 'x-folinel-sync-version: 1' --json '{"reader":true}' -o /dev/null -w '%{http_code}' "$sync/exchange")" = 401
+            test "$(visit -H 'x-folinel-sync-version: 1' --json "{\"key\":\"$key\",\"markdown\":\"\"}" -o /dev/null -w '%{http_code}' "$sync/body/put")" = 401
+            test "$(visit -H 'x-folinel-sync-version: 1' --json "{\"key\":\"$key\"}" -o /dev/null -w '%{http_code}' "$sync/body/get")" = 401
+            for path in library/crdt-access library/crdt/events sync-notifications sync-notifications/stream; do
+              test "$(visit -H 'x-folinel-sync-version: 1' -o /dev/null -w '%{http_code}' "https://$domain/api/v1/account/$path")" = 404
+            done
+            for route in push pull extension body/put body/get; do
+              test "$(visit -H 'x-folinel-sync-version: 1' --json '{}' -o /dev/null -w '%{http_code}' "https://$domain/api/v1/account/library/crdt/$route")" = 404
+            done
+            test "$(visit --json '{}' -o /dev/null -w '%{http_code}' "https://$domain/api/v1/account/sync-notifications")" = 404
           done
           login_status() {
             visit -o /dev/null -w '%{http_code}' -H "Origin: $1" \
               --json '{"email":"missing@example.test","password":"ci-test-only"}' \
-              https://admin.folinel.test/api/auth/sign-in/email
+              "${2:-https://admin.folinel.test}/api/auth/sign-in/email"
           }
           test "$(login_status https://admin.folinel.test)" = 401
+          test "$(login_status https://app.folinel.test https://app.folinel.test)" = 401
           test "$(login_status https://folinel.test)" = 403

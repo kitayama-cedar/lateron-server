@@ -183,7 +183,7 @@ export function createOpenApiPlugin({ enabled }: OpenApiOptions) {
         {
           name: '内容库',
           description:
-            '复核本人会话并获取 CRDT 内容库身份，内容推拉与通知由同步服务处理。',
+            '复核本人会话并访问统一 Bun / SQLite 私人内容库；按编辑时间处理操作，以版本补拉完整元数据并通过 SSE 通知变更。',
         },
         { name: '账户', description: '当前登录账号的安全资料操作' },
         {

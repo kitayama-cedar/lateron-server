@@ -4,6 +4,7 @@ import {
   forbiddenModel,
   unauthorizedModel,
 } from '../../plugins/admin-access';
+import { articleRoutes } from '../articles';
 import { auditRoutes } from '../audit';
 import { adminMembershipRoutes } from '../memberships';
 import { adminRedemptionRoutes } from '../redemption-codes';
@@ -14,6 +15,7 @@ import { adminUserRoutes } from './users';
 export const adminRoutes = new Elysia({ prefix: '/api/v1/admin' })
   .use(adminAccess)
   .use(auditRoutes)
+  .use(articleRoutes)
   .use(adminUserRoutes)
   .use(adminMembershipRoutes)
   .use(adminRedemptionRoutes)

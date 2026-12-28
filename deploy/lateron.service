@@ -1,5 +1,5 @@
 [Unit]
-Description=Folinel API
+Description=Folinel Bun API, HTTP sync and SSE
 After=network.target
 
 [Service]
@@ -12,6 +12,7 @@ Environment=NODE_ENV=production
 Restart=on-failure
 RestartSec=3s
 TimeoutStopSec=30s
+LimitNOFILE=65536
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes

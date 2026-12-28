@@ -58,7 +58,9 @@ export const pricingModel = z.strictObject({
       price,
       originalPrice: label()
         .nullish()
-        .describe('省略时沿用官网原价，null 隐藏原价。'),
+        .describe(
+          '省略时不覆盖客户端展示，null 隐藏原价；不代表已确认商业条款。',
+        ),
       earlyBirdActive: z.boolean().optional(),
       checkoutUrl: link.nullish(),
     })
@@ -66,9 +68,37 @@ export const pricingModel = z.strictObject({
   packs: z.strictObject({ small: pack, medium: pack, large: pack }).optional(),
 });
 
+export const noticeModel = z
+  .strictObject({
+    id: label(),
+    message: label(1000),
+    badge: label(32).optional(),
+    actionLabel: label().optional(),
+    actionUrl: link.nullish(),
+    tone: z.enum(['info', 'promo', 'warning']),
+    dismissible: z.boolean(),
+    startsAt: z.iso.datetime({ offset: true }).max(35).nullish(),
+    endsAt: z.iso.datetime({ offset: true }).max(35).nullish(),
+  })
+  .refine(
+    (notice) =>
+      !notice.startsAt ||
+      !notice.endsAt ||
+      Date.parse(notice.startsAt) < Date.parse(notice.endsAt),
+    { message: '公告结束时间必须晚于开始时间。' },
+  )
+  .refine(
+    (notice) => Boolean(notice.actionLabel) === Boolean(notice.actionUrl),
+    {
+      message: '公告按钮文字与链接必须一起配置。',
+    },
+  );
+export type SiteNotice = z.infer<typeof noticeModel>;
+
 export const settingsModel = z.strictObject({
   revision: z.int().nonnegative(),
   releases: releasesModel,
   pricing: pricingModel,
+  notice: noticeModel.nullable().default(null),
 });
 export type SiteSettings = z.infer<typeof settingsModel>;

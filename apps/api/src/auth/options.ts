@@ -38,10 +38,10 @@ export function createAuthOptions(input: {
   return {
     appName: 'Folinel',
     baseURL,
-    // 官网与后台都通过同源网关登录；不关闭库的 Origin／CSRF 校验。
+    // 网页版与后台都通过同源网关登录；不关闭库的 Origin／CSRF 校验。
     trustedOrigins: [
       ...new Set([
-        'https://whispera.ink',
+        'https://app.whispera.ink',
         'https://admin.whispera.ink',
         ...(process.env.BETTER_AUTH_TRUSTED_ORIGINS ?? '')
           .split(',')

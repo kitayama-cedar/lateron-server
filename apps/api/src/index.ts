@@ -2,6 +2,7 @@ import { createApp } from './app';
 import { authHandler } from './auth/config';
 import { closeDatabase, db, openDatabase } from './db/sqlite/runtime';
 import { StorageMaintenance } from './maintenance/storage';
+import { closeLibraryEvents } from './routes/library/events';
 
 const port = Number(process.env.API_PORT ?? 8787);
 const hostname = process.env.API_HOST ?? '127.0.0.1';
@@ -23,6 +24,7 @@ try {
   const app = createApp(authHandler)
     .onStop(async () => {
       clearInterval(metrics);
+      closeLibraryEvents();
       await maintenance.stop();
       await closeDatabase();
     })

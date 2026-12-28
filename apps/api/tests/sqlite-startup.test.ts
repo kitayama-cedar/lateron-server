@@ -63,6 +63,7 @@ describe('SQLite 启动版本检查只读且不自动迁移', () => {
     'alter table ai_settings drop column max_output',
     'alter table ai_provider drop column paused',
     'alter table vector_provider drop column cooldown_until',
+    'alter table site_settings drop column notice',
   ])('不完整结构明确拒绝：%s', async (statement) => {
     await store.transaction(async (tx) => {
       await tx.run(sql.raw(statement));
@@ -122,6 +123,37 @@ const oldContentTables = () =>
       sql`select name from sqlite_schema where type='table' and name glob 'library_*'`,
     ),
   );
+
+it('0022 公告迁移保留既有官网配置、修订号和账号', async () => {
+  await openPreviousVersion(21);
+  await store.transaction(async (tx) => {
+    await tx.run(
+      sql`insert into site_settings (id,revision,releases,pricing) values (1,7,'{"version":null,"artifacts":{}}','{}')`,
+    );
+    await tx.run(
+      sql`insert into user(id,name,email) values ('owner','测试','owner@example.test')`,
+    );
+  });
+  await expect(assertSqliteSchemaCurrent(store)).rejects.toThrow();
+  expect(await upgradeSqliteDatabase(path)).toBe(true);
+  await assertSqliteSchemaCurrent(store);
+  expect(
+    await store.transaction((tx) =>
+      tx.all(sql`select revision,releases,pricing,notice from site_settings`),
+    ),
+  ).toEqual([
+    {
+      revision: 7,
+      releases: '{"version":null,"artifacts":{}}',
+      pricing: '{}',
+      notice: null,
+    },
+  ]);
+  expect(
+    await store.transaction((tx) => tx.all(sql`select id from user`)),
+  ).toEqual([{ id: 'owner' }]);
+  expect(await upgradeSqliteDatabase(path)).toBe(false);
+});
 
 it('升级 0014 保留生成模型和站点，移除已废弃费率列并补齐向量暂停列', async () => {
   await openPreviousVersion(14);

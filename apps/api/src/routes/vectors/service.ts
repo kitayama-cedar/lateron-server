@@ -18,13 +18,13 @@ import {
   walletConfig,
   walletEligibility,
 } from '../ai-wallet/service';
-import {
-  type CrdtArticleSource,
-  isCrdtArticleSnapshotCurrent,
-  readCrdtArticleBodies,
-  readCrdtArticleSnapshot,
-} from '../library/crdt-read';
 import { LibraryError } from '../library/errors';
+import {
+  type ArticleSource,
+  isArticleSnapshotCurrent,
+  readArticleBodies,
+  readArticleSnapshot,
+} from '../library/read';
 import { consumeMembershipLimit } from '../memberships/access';
 import {
   dimensions,
@@ -76,8 +76,8 @@ const indexScope = (userId: string, documentId: string) =>
     eq(aiVectorIndex.documentId, documentId),
   );
 
-function sourceFingerprint(source: CrdtArticleSource) {
-  // Dart 正文键为不可变内容地址，包含标题与版本化分块协议，但不受其他文章变更影响。
+function sourceFingerprint(source: ArticleSource) {
+  // 正文键是不可变内容地址，标题与分块版本参与身份，不受其他文章变更影响。
   return createHash('sha256')
     .update(
       JSON.stringify([
@@ -221,8 +221,8 @@ function splitOversizedBlock(block: string, maxLen: number): string[] {
     if (current && currentLen + joiner.length + len > maxLen) {
       pushCurrent();
     }
+    currentLen = (current ? currentLen + joiner.length : 0) + len;
     current = current ? `${current}${joiner}${sentence}` : sentence;
-    currentLen = codePointLength(current);
   }
   pushCurrent();
   return parts;
@@ -261,8 +261,8 @@ export function chunksFor(body: string) {
       current = unit;
       currentLen = unitLen;
     } else {
+      currentLen = (current ? currentLen + 2 : 0) + unitLen;
       current = current ? `${current}\n\n${unit}` : unit;
-      currentLen = codePointLength(current);
     }
   }
   if (current.trim()) coreChunks.push(current.trim());
@@ -339,7 +339,7 @@ function withVerifiedOwner<T>(
     return result;
   });
 }
-async function crdt<T>(work: () => Promise<T>) {
+async function readLibraryForVectorOperation<T>(work: () => Promise<T>) {
   try {
     return await work();
   } catch (error) {
@@ -356,10 +356,9 @@ async function assertCurrent(
   signal: AbortSignal,
 ) {
   if (
-    !(await crdt(() =>
-      isCrdtArticleSnapshotCurrent(authorization, version, {
+    !(await readLibraryForVectorOperation(() =>
+      isArticleSnapshotCurrent(authorization, version, {
         signal,
-        skipOwnerCheck: true,
       }),
     ))
   )
@@ -441,7 +440,7 @@ function finish(
 async function pruneDeleted(
   tx: SqliteTransaction,
   userId: string,
-  articles: readonly CrdtArticleSource[],
+  articles: readonly ArticleSource[],
 ) {
   const live = articles.map(({ id }) => id);
   await tx
@@ -475,8 +474,8 @@ export async function indexLibraryArticle(
   let reserved = false;
   let acceptedUnits = 0;
   try {
-    const snapshot = await crdt(() =>
-      readCrdtArticleSnapshot(authorization, { signal, skipOwnerCheck: true }),
+    const snapshot = await readLibraryForVectorOperation(() =>
+      readArticleSnapshot(authorization, { signal }),
     );
     const source = snapshot.articles.find(({ id }) => id === articleId);
     if (!source) {
@@ -513,10 +512,9 @@ export async function indexLibraryArticle(
       });
       return { ...result, indexed: current.chunkCount, chargedUnits: 0 };
     }
-    const bodies = await crdt(() =>
-      readCrdtArticleBodies(authorization, [source], {
+    const bodies = await readLibraryForVectorOperation(() =>
+      readArticleBodies(authorization, [source], {
         signal,
-        skipOwnerCheck: true,
       }),
     );
     const body = bodies.get(source.bodyKey);
@@ -696,8 +694,8 @@ export async function retrieveLibraryEvidence(
   const signal = requestSignal(client);
   const userId =
     input.verifiedUserId ?? (await authorizedOwner(authorization, signal));
-  const snapshot = await crdt(() =>
-    readCrdtArticleSnapshot(authorization, { signal, skipOwnerCheck: true }),
+  const snapshot = await readLibraryForVectorOperation(() =>
+    readArticleSnapshot(authorization, { signal }),
   );
   const liveIds = new Set(snapshot.articles.map(({ id }) => id));
   const sources = new Map(
@@ -800,7 +798,7 @@ export async function retrieveLibraryEvidence(
           )
           .limit(maxItems * 3),
       );
-      const selected = new Map<string, CrdtArticleSource>();
+      const selected = new Map<string, ArticleSource>();
       for (const { articleId, fingerprint } of matches) {
         const entry = sources.get(articleId);
         if (
@@ -810,10 +808,9 @@ export async function retrieveLibraryEvidence(
           selected.set(articleId, entry.source);
       }
       if (selected.size) {
-        const bodies = await crdt(() =>
-          readCrdtArticleBodies(authorization, [...selected.values()], {
+        const bodies = await readLibraryForVectorOperation(() =>
+          readArticleBodies(authorization, [...selected.values()], {
             signal,
-            skipOwnerCheck: true,
           }),
         );
         const parts = new Map<string, Map<string, string>>();

@@ -21,12 +21,12 @@ import {
   walletConfig,
   walletEligibility,
 } from '../ai-wallet/service';
-import {
-  isCrdtArticleSnapshotCurrent,
-  readCrdtArticleBodies,
-  readCrdtArticleSnapshot,
-} from '../library/crdt-read';
 import { LibraryError } from '../library/errors';
+import {
+  isArticleSnapshotCurrent,
+  readArticleBodies,
+  readArticleSnapshot,
+} from '../library/read';
 import {
   consumeMembershipLimit,
   MembershipRejected,
@@ -122,17 +122,13 @@ async function readInput(
   }
   const articleId = body.articleId;
   const { articles, bodies } = await (async () => {
-    const options = { signal, skipOwnerCheck: true };
-    const snapshot = await readCrdtArticleSnapshot(authorization, options);
+    const options = { signal };
+    const snapshot = await readArticleSnapshot(authorization, options);
     const selected = snapshot.articles.filter(({ id }) => id === articleId);
     if (!selected.length) throw new TaskError('AI_EVIDENCE_NOT_FOUND');
-    const bodies = await readCrdtArticleBodies(
-      authorization,
-      selected,
-      options,
-    );
+    const bodies = await readArticleBodies(authorization, selected, options);
     if (
-      !(await isCrdtArticleSnapshotCurrent(
+      !(await isArticleSnapshotCurrent(
         authorization,
         snapshot.version,
         options,

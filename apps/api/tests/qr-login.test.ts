@@ -225,7 +225,7 @@ describe('手机扫码授权与桌面独立会话', () => {
       expect(await (await get('/api/auth/get-session')).json()).toMatchObject({
         user: { id: actor.id },
       });
-      const access = await get('/api/v1/account/library/crdt-access');
+      const access = await get('/api/v1/account/library/sync/access');
       expect(await access.json()).toMatchObject({
         data: {
           ownerId: actor.id,

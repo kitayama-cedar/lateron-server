@@ -287,6 +287,17 @@ def inspect_storage(data_dir, library_db, account_db):
         inode_percent = round(inode_used * 100.0 / inode_total, 2) if inode_total else 0.0
     except OSError:
         pass
+    sizes = {
+        'accountDbBytes': file_size(account_db),
+        'accountWalBytes': file_size(f'{account_db}-wal'),
+    }
+    # 统一账号／内容库只计一次，未配置独立库时不访问历史内容目录。
+    if library_db and Path(library_db) != Path(account_db):
+        sizes.update({
+            'libraryDbBytes': file_size(library_db),
+            'libraryWalBytes': file_size(f'{library_db}-wal'),
+            'libraryShmBytes': file_size(f'{library_db}-shm'),
+        })
     return {
         'diskPath': str(usage_target),
         'diskTotalBytes': usage.total,
@@ -296,11 +307,7 @@ def inspect_storage(data_dir, library_db, account_db):
         'inodeTotal': inode_total,
         'inodeUsed': inode_used,
         'inodeUsedPercent': inode_percent,
-        'libraryDbBytes': file_size(library_db),
-        'libraryWalBytes': file_size(f'{library_db}-wal'),
-        'libraryShmBytes': file_size(f'{library_db}-shm'),
-        'accountDbBytes': file_size(account_db),
-        'accountWalBytes': file_size(f'{account_db}-wal'),
+        **sizes,
     }
 
 

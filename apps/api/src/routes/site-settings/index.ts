@@ -10,12 +10,13 @@ import {
   unauthorizedModel,
 } from '../../plugins/admin-access';
 import {
+  noticeModel,
   pricingModel,
   releasesModel,
   type SiteSettings,
   settingsModel,
 } from './model';
-import { manageSettings, readSettings } from './service';
+import { activeNotice, manageSettings, readSettings } from './service';
 
 const failure = errorResponseModel(t.Literal('INTERNAL_SERVER_ERROR'));
 const adminResponses = {
@@ -85,10 +86,27 @@ export function siteSettingsRoutes() {
           operationId: 'getSitePricing',
           summary: 'GET /api/v1/pricing',
           description:
-            '匿名读取官网价格覆盖和固定支付链接，缺省字段沿用页面默认值。',
+            '匿名读取价格展示配置和外部购买链接；不证明商业条款已确认、已付款或已发放权益。',
         },
       },
       async () => ({ data: (await load()).pricing }),
+    )
+    .get(
+      '/api/v1/site-notice',
+      {
+        response: {
+          200: z.object({ data: noticeModel.nullable() }),
+          500: failure,
+        },
+        detail: {
+          ...publicDetail,
+          operationId: 'getSiteNotice',
+          summary: 'GET /api/v1/site-notice',
+          description:
+            '匿名读取当前已生效的公告；未发布、未开始或已结束时 data 为 null。',
+        },
+      },
+      async () => ({ data: activeNotice((await load()).notice) }),
     )
     .use(adminAccess)
     .get(

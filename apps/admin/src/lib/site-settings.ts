@@ -43,6 +43,10 @@ export function readDraft(
   const flag = (name: string) =>
     text(name) === undefined ? undefined : text(name) === "true"
   const publishedAt = text("publishedAt")
+  const noticeTime = (name: string) => {
+    const value = text(name)
+    return value ? new Date(value).toISOString() : null
+  }
   const artifacts: SiteSettings["releases"]["artifacts"] = {}
   for (const [key] of platforms) {
     const url = text(`${key}.url`)
@@ -66,6 +70,21 @@ export function readDraft(
   }
   return {
     revision,
+    notice: data.has("notice.enabled")
+      ? {
+          id: text("notice.id") ?? "",
+          message: text("notice.message") ?? "",
+          badge: text("notice.badge"),
+          actionLabel: text("notice.actionLabel"),
+          actionUrl: text("notice.actionUrl") ?? null,
+          tone: text("notice.tone") as NonNullable<
+            SiteSettings["notice"]
+          >["tone"],
+          dismissible: data.has("notice.dismissible"),
+          startsAt: noticeTime("notice.startsAt"),
+          endsAt: noticeTime("notice.endsAt"),
+        }
+      : null,
     releases: {
       version: text("version") ?? null,
       publishedAt: publishedAt ? new Date(publishedAt).toISOString() : null,

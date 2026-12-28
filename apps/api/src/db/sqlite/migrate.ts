@@ -93,6 +93,8 @@ export function migrationState(
     );
   if (recorded.length >= 20) tables.push('ai_purchase_code');
   if (recorded.length >= 21) tables.push('vector_provider_usage');
+  if (recorded.length >= 22)
+    tables.push('browser_article', 'browser_body', 'browser_library');
   return { tables, pending: recorded.length < expected.length };
 }
 
@@ -118,6 +120,8 @@ async function verifyHistory(tx: SqliteTransaction, allowUpgrade: boolean) {
     }
     await tx.all(sql`select paused,cooldown_until from ai_provider limit 0`);
   }
+  if (recorded.length >= 23)
+    await tx.all(sql`select notice from site_settings limit 0`);
   if ((await tx.all(sql`pragma foreign_key_check`)).length)
     throw new Error('SQLite 外键检查失败。');
   return pending;

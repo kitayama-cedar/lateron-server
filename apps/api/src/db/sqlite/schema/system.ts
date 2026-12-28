@@ -19,7 +19,7 @@ export const blockedEmailDomain = sqliteTable('blocked_email_domain', {
   domain: text('domain').notNull().primaryKey(),
 });
 
-// 官网只保留当前发布的两份配置，修订号用于防止并发编辑互相覆盖。
+// 官网只保留当前发布的配置，修订号用于防止并发编辑互相覆盖。
 export const siteSettings = sqliteTable(
   'site_settings',
   {
@@ -27,6 +27,7 @@ export const siteSettings = sqliteTable(
     revision: integer('revision').notNull(),
     releases: text('releases', { mode: 'json' }).notNull(),
     pricing: text('pricing', { mode: 'json' }).notNull(),
+    notice: text('notice', { mode: 'json' }),
   },
   (table) => [
     check('site_settings_singleton', sql`${table.id} = 1`),

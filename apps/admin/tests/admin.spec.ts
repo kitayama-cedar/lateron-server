@@ -604,6 +604,9 @@ test("官网配置：发布下载、价格与跳转链接，刷新后保留，�
   await page.getByLabel("早鸟标记").selectOption("false")
   await page.getByLabel("中包 推荐").selectOption("false")
   await page.getByLabel("中包 支付链接").fill("/pay/medium")
+  await page.getByRole("checkbox", { name: "发布公告", exact: true }).check()
+  await page.getByLabel("公告 ID", { exact: true }).fill("test-notice")
+  await page.getByLabel("公告内容", { exact: true }).fill("隔离测试公告")
   await publish()
   expect(await (await request.get("/api/v1/pricing")).json()).toEqual({
     data: {
@@ -625,8 +628,21 @@ test("官网配置：发布下载、价格与跳转链接，刷新后保留，�
       },
     },
   })
+  expect(await (await request.get("/api/v1/site-notice")).json()).toMatchObject(
+    {
+      data: {
+        id: "test-notice",
+        message: "隔离测试公告",
+        tone: "info",
+        dismissible: true,
+      },
+    }
+  )
   await page.reload()
   await expect(version).toHaveValue("1.2.3")
+  await expect(page.getByLabel("公告内容", { exact: true })).toHaveValue(
+    "隔离测试公告"
+  )
   await page.setViewportSize({ width: 390, height: 844 })
   expect(
     await page.evaluate(
@@ -641,6 +657,7 @@ test("官网配置：发布下载、价格与跳转链接，刷新后保留，�
   await page.getByLabel("早鸟标记").selectOption("")
   await page.getByLabel("中包 推荐").selectOption("")
   await page.getByLabel("中包 支付链接").fill("")
+  await page.getByRole("checkbox", { name: "发布公告", exact: true }).uncheck()
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= innerWidth
@@ -652,6 +669,9 @@ test("官网配置：发布下载、价格与跳转链接，刷新后保留，�
   })
   const cleared = await (await request.get("/api/v1/releases/latest")).json()
   expect(cleared.data.artifacts).toEqual({})
+  expect(await (await request.get("/api/v1/site-notice")).json()).toEqual({
+    data: null,
+  })
 })
 
 test("真实登录、分页、筛选、详情与多次重登无需设备凭据", async ({ page }) => {
@@ -1017,9 +1037,13 @@ test("移动端抽屉导航、桌面/窄屏切换与全页面零横向溢出", a
   // 登录页窄屏无横向溢出
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto("/")
-  await expect(page.getByRole("heading", { name: "登录管理后台" })).toBeVisible()
+  await expect(
+    page.getByRole("heading", { name: "登录管理后台" })
+  ).toBeVisible()
   expect(
-    await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth
+    )
   ).toBe(true)
 
   // 桌面端登录并检查桌面壳层可见性
@@ -1186,4 +1210,262 @@ test("移动端抽屉导航、桌面/窄屏切换与全页面零横向溢出", a
   }
 
   await logout(page)
+})
+
+const articleStats = {
+  saves: 157,
+  today: 8,
+  collectors: 37,
+  missing: 2,
+  objects: 32,
+  storedBytes: 1048576,
+}
+const articleItem = {
+  id: "article-1",
+  title: null,
+  url: null,
+  author: null,
+  summary: null,
+  kind: "web",
+  scope: "private",
+  status: "ok",
+  firstSaved: 1767000000,
+  lastSaved: 1767001000,
+  updatedAt: 1767001200,
+  collectors: 8,
+  saves: 9,
+  bytes: 2048,
+  read: 4,
+  starred: 0,
+  archived: 1,
+  highlights: 2,
+  notes: 0,
+  ownerId: null,
+  previewKey: null,
+}
+const unifiedArticles = { view: "articles", page: 1 }
+
+test("文章管理：统一私人库、脱敏下钻与精确筛选、秒级时间和分页", async ({
+  page,
+}) => {
+  await login(page)
+  const requests: unknown[] = []
+  let previews = 0
+  await page.route("**/api/v1/admin/articles/preview", (route) => {
+    previews++
+    return route.fulfill({
+      status: 403,
+      json: { error: { code: "FORBIDDEN", message: "不可预览私人正文" } },
+    })
+  })
+  await page.route("**/api/v1/admin/articles/query", (route) => {
+    expect(route.request().method()).toBe("POST")
+    const body = route.request().postDataJSON()
+    requests.push(body)
+    const item =
+      body.view === "records"
+        ? {
+            ...articleItem,
+            ownerId: "reader-42",
+            previewKey: null,
+            read: null,
+            starred: null,
+            archived: null,
+            highlights: null,
+            notes: null,
+          }
+        : articleItem
+    return route.fulfill({
+      json: { data: { stats: articleStats, total: 21, items: [item] } },
+    })
+  })
+  await page.getByRole("link", { name: "文章管理" }).click()
+  await expect(page.getByText("标题已脱敏")).toBeVisible()
+  expect(requests.at(-1)).toEqual(unifiedArticles)
+  await expect(page.getByLabel("文章来源")).toHaveCount(0)
+  await expect(page.getByLabel("文章统计")).toContainText("1 MiB")
+  await page.getByRole("button", { name: "详情" }).click()
+  const dialog = page.getByRole("dialog")
+  await expect(dialog).toContainText("标题已脱敏")
+  await expect(dialog).toContainText("阅读互动")
+  await expect(dialog).not.toContainText("收藏用户 ID")
+  expect(previews).toBe(0)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(
+    dialog.getByRole("button", { name: "预览公开正文" })
+  ).toHaveCount(0)
+  await expect(dialog.locator("pre, img, a")).toHaveCount(0)
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true
+  )
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click()
+  await page.getByRole("button", { name: "详情" }).click()
+  await expect(
+    dialog.getByRole("button", { name: "预览公开正文" })
+  ).toHaveCount(0)
+  await expect(dialog.locator("pre")).toHaveCount(0)
+  await dialog.getByRole("button", { name: "查看收藏记录" }).click()
+  await expect(page.getByText("文章 ID：article-1")).toBeVisible()
+  await page.getByRole("button", { name: "详情" }).click()
+  const drilled = {
+    ...unifiedArticles,
+    view: "records",
+    articleId: "article-1",
+  }
+  expect(requests.at(-1)).toEqual(drilled)
+  await expect(dialog).toContainText("reader-42")
+  await expect(dialog).not.toContainText(/阅读互动|预览公开正文/)
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click()
+  expect(previews).toBe(0)
+  await page.getByLabel("搜索文章").fill(" article ")
+  await page.getByLabel("收藏用户").fill("reader@example.test")
+  await page.getByLabel("排序依据").selectOption("bytes")
+  await page.getByLabel("排序方向").selectOption("asc")
+  await page.getByText("更多筛选").click()
+  await page.getByLabel("类型", { exact: true }).fill("web")
+  await page.getByLabel("存储范围").selectOption("private")
+  await page.getByLabel("正文状态").selectOption("ok")
+  const value = "2026-01-02T12:34:56"
+  const seconds = await page.evaluate((date) => Date.parse(date) / 1000, value)
+  await page.getByLabel(/收藏时间起/).fill(value)
+  await page.getByLabel(/收藏时间止/).fill("2026-01-02T12:34:55")
+  await page.getByRole("button", { name: "查询" }).click()
+  await expect(page.getByRole("alert")).toContainText(
+    "起始时间不能晚于结束时间"
+  )
+  await page.getByLabel(/收藏时间止/).fill(value)
+  await page.getByRole("button", { name: "查询" }).click()
+  const filtered = {
+    ...drilled,
+    q: "article",
+    account: "reader@example.test",
+    sort: "bytes",
+    direction: "asc",
+    kind: "web",
+    scope: "private",
+    status: "ok",
+    from: seconds,
+    to: seconds,
+  }
+  await expect.poll(() => requests.at(-1)).toEqual(filtered)
+  await page.getByRole("button", { name: "下一页" }).click()
+  await expect(page.getByText(/第 2 页/)).toBeVisible()
+  expect(requests.at(-1)).toEqual({ ...filtered, page: 2 })
+  await expect(page.getByLabel("文章统计")).toContainText("157")
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth
+    )
+  ).toBe(true)
+  await page.getByRole("button", { name: "重置" }).click()
+  await expect
+    .poll(() => requests.at(-1))
+    .toEqual({ ...unifiedArticles, view: "records" })
+  await expect(page.getByLabel("收藏用户")).toHaveValue("")
+  await page.getByRole("button", { name: "聚合文章" }).click()
+  await expect.poll(() => requests.at(-1)).toEqual(unifiedArticles)
+  await page.getByRole("button", { name: "收藏记录", exact: true }).click()
+  await expect
+    .poll(() => requests.at(-1))
+    .toEqual({ ...unifiedArticles, view: "records" })
+  await expect(page).toHaveURL(/\/#articles$/)
+})
+
+test("文章管理：普通管理员仅看总览，统一查询失败后重试空状态", async ({
+  page,
+}) => {
+  await login(page, "manager")
+  let attempts = 0
+  let failed = false
+  const stats = { ...articleStats, objects: null, storedBytes: null }
+  await page.route("**/api/v1/admin/articles/query", (route) => {
+    expect(route.request().method()).toBe("POST")
+    expect(route.request().postDataJSON()).toEqual(unifiedArticles)
+    attempts++
+    if (failed)
+      return route.fulfill({
+        status: 503,
+        json: {
+          error: {
+            code: "ARTICLE_UNAVAILABLE",
+            message: "文章数据暂不可用，请稍后重试。",
+          },
+        },
+      })
+    return route.fulfill({
+      json: {
+        data: {
+          stats: { ...stats, today: attempts > 2 ? 0 : 8 },
+          total: 0,
+          items: [],
+        },
+      },
+    })
+  })
+  await page.getByRole("link", { name: "文章管理" }).click()
+  await expect(page.getByText("暂无符合条件的记录")).toBeVisible()
+  await expect(page.getByLabel("文章统计")).toContainText("157")
+  await expect(page.getByLabel("文章来源")).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "收藏记录" })).toHaveCount(0)
+  await expect(page.getByLabel("收藏用户")).toHaveCount(0)
+  await expect(page.getByText(/存储用量|存储对象|正文大小/)).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "详情" })).toHaveCount(0)
+  const loadedAttempts = attempts
+  failed = true
+  await page.getByRole("button", { name: "刷新列表" }).click()
+  await expect(page.getByRole("alert")).toContainText(
+    "暂时无法连接服务，请稍后重试。"
+  )
+  expect(attempts).toBe(loadedAttempts + 1)
+  await expect(page.getByLabel("文章统计")).not.toContainText("157")
+  failed = false
+  await page.getByRole("button", { name: "重新加载" }).click()
+  await expect(page.getByText("暂无符合条件的记录")).toBeVisible()
+  await expect(page.getByRole("alert")).toHaveCount(0)
+  await expect(page.getByLabel("文章统计")).toContainText("今日新增0")
+  // 开发期挂载可重建首轮请求；两次手动操作各只新增一次请求。
+  expect(attempts).toBe(loadedAttempts + 2)
+})
+
+test("文章管理：超管查询失败不显示旧脱敏列表，重试后保留空页总览", async ({
+  page,
+}) => {
+  await login(page)
+  let state: "items" | "failure" | "empty" = "items"
+  await page.route("**/api/v1/admin/articles/query", (route) => {
+    expect(route.request().postDataJSON()).toEqual(unifiedArticles)
+    if (state === "failure")
+      return route.fulfill({
+        status: 503,
+        json: {
+          error: {
+            code: "ARTICLE_UNAVAILABLE",
+            message: "文章数据暂不可用，请稍后重试。",
+          },
+        },
+      })
+    return route.fulfill({
+      json: {
+        data: {
+          stats: articleStats,
+          total: state === "empty" ? 0 : 1,
+          items: state === "empty" ? [] : [articleItem],
+        },
+      },
+    })
+  })
+  await page.getByRole("link", { name: "文章管理" }).click()
+  await expect(page.getByText("标题已脱敏")).toBeVisible()
+  state = "failure"
+  await page.getByRole("button", { name: "刷新列表" }).click()
+  await expect(page.getByRole("alert")).toContainText(
+    "暂时无法连接服务，请稍后重试。"
+  )
+  await expect(page.getByText("标题已脱敏")).toHaveCount(0)
+  await expect(page.getByLabel("文章统计")).not.toContainText("1 MiB")
+  state = "empty"
+  await page.getByRole("button", { name: "重新加载" }).click()
+  await expect(page.getByText("暂无符合条件的记录")).toBeVisible()
+  await expect(page.getByRole("alert")).toHaveCount(0)
+  await expect(page.getByLabel("文章统计")).toContainText("1 MiB")
 })
