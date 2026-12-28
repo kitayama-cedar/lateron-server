@@ -85,6 +85,83 @@
       "when": 1797056806508,
       "tag": "0011_remove_device_management",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797571916907,
+      "tag": "0012_site_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1797667880481,
+      "tag": "0013_vectors",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1797951226039,
+      "tag": "0014_ai_providers",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1797951849689,
+      "tag": "0015_ai_chat",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "6",
+      "when": 1797953915044,
+      "tag": "0016_ai_usage",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "6",
+      "when": 1797995032691,
+      "tag": "0017_ops_alerts_and_backups",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1798019053899,
+      "tag": "0018_melodic_korg",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "6",
+      "when": 1798021842726,
+      "tag": "0019_goofy_kid_colt",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1798024382390,
+      "tag": "0020_ai_vector_cleanup",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1798367135232,
+      "tag": "0021_browser_library",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1798388426813,
+      "tag": "0022_site_notice",
+      "breakpoints": true
     }
   ]
 }

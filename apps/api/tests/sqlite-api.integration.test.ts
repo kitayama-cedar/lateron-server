@@ -13,7 +13,7 @@ import { db } from '../src/db/sqlite/runtime';
 import * as tables from '../src/db/sqlite/schema';
 import { openSqliteStore } from '../src/db/sqlite/store';
 import * as smtp from '../src/email/smtp';
-import { syncDatabaseName } from '../src/routes/library/database-name';
+import { deriveLibraryId } from '../src/routes/library/library-id';
 import { codeCreationLimiter } from '../src/routes/memberships/access';
 
 function required<T>(value: T): NonNullable<T> {
@@ -131,7 +131,7 @@ async function login(actor: Actor, suppliedPassword = password) {
 async function code(superAdmin: Actor, plan: 'pro' = 'pro') {
   await codeCreationLimiter.delete(superAdmin.id);
   const created = await json(
-    await request('/api/admin/v1/redemption-codes', superAdmin, 'POST', {
+    await request('/api/v1/admin/redemption-codes', superAdmin, 'POST', {
       plan,
       durationDays: 2,
     }),
@@ -174,10 +174,229 @@ afterEach(async () => {
   rmSync(directory, { recursive: true, force: true });
 });
 
+describe('官网发布配置', () => {
+  const admin = '/api/v1/admin/site-settings';
+  const releases = '/api/v1/releases/latest';
+  const pricing = '/api/v1/pricing';
+  const notice = '/api/v1/site-notice';
+  const empty = {
+    revision: 0,
+    releases: {
+      version: null,
+      publishedAt: null,
+      releaseNotesUrl: null,
+      artifacts: {},
+    },
+    pricing: {},
+    notice: null,
+  };
+  const settings = {
+    revision: 0,
+    notice: {
+      id: 'maintenance-1',
+      message: '服务维护公告',
+      tone: 'info',
+      dismissible: true,
+      actionLabel: '查看说明',
+      actionUrl: '/support',
+    },
+    releases: {
+      version: '1.0.0',
+      publishedAt: '2026-12-20T00:00:00Z',
+      releaseNotesUrl: '/notes/1',
+      artifacts: {
+        'macos-arm64': {
+          url: 'https://cdn.example.test/app.dmg',
+          fileName: 'app.dmg',
+          size: '48 MB',
+          sha256: 'a'.repeat(64),
+        },
+        'android-apk': { url: '/app.apk' },
+      },
+    },
+    pricing: {
+      free: { price: '¥0' },
+      pro: {
+        price: '¥48',
+        earlyBirdActive: false,
+        originalPrice: null,
+        checkoutUrl: 'https://pay.example.test/pro',
+      },
+      packs: {
+        medium: {
+          price: '¥18',
+          points: '450 点',
+          unitPrice: '¥0.04 / 点',
+          featured: false,
+          checkoutUrl: '/pay/medium',
+        },
+      },
+    },
+  };
+
+  it('匿名读取默认值；超管发布后公开接口仅返回各自配置，重建应用后仍可读取和清空', async () => {
+    const owner = await seed('super_admin');
+    expect(await json(await request(releases))).toEqual({
+      data: empty.releases,
+    });
+    expect(await json(await request(pricing))).toEqual({ data: {} });
+    expect(await json(await request(notice))).toEqual({ data: null });
+    expect(await json(await request(admin, owner))).toEqual({ data: empty });
+    const saved = { ...settings, revision: 1 };
+    expect(await json(await request(admin, owner, 'PUT', settings))).toEqual({
+      data: saved,
+    });
+    expect(await json(await request(pricing))).toEqual({
+      data: settings.pricing,
+    });
+    expect(await json(await request(releases))).toEqual({
+      data: settings.releases,
+    });
+    expect(await json(await request(notice))).toEqual({
+      data: settings.notice,
+    });
+    app = createApp(authHandler);
+    expect(await json(await request(admin, owner))).toEqual({ data: saved });
+    expect(await json(await request(releases))).toEqual({
+      data: settings.releases,
+    });
+    expect(await json(await request(notice))).toEqual({
+      data: settings.notice,
+    });
+    expect(await rows('audit_event')).toMatchObject([
+      {
+        actor_user_id: owner.id,
+        event_type: 'site_settings.updated',
+        target: 'revision:1',
+      },
+    ]);
+    await json(await request(admin, owner, 'PUT', { ...empty, revision: 1 }));
+    expect(await json(await request(pricing))).toEqual({ data: {} });
+    expect(await json(await request(notice))).toEqual({ data: null });
+    expect(await json(await request(releases))).toEqual({
+      data: empty.releases,
+    });
+  });
+
+  it('匿名、用户和日常管理员不能读写管理配置', async () => {
+    for (const actor of [undefined, await seed(), await seed('admin')]) {
+      await json(await request(admin, actor), actor ? 403 : 401);
+      await json(
+        await request(admin, actor, 'PUT', settings),
+        actor ? 403 : 401,
+      );
+    }
+    expect(await rows('audit_event')).toEqual([]);
+    expect(await json(await request(pricing))).toEqual({ data: {} });
+  });
+
+  it('拒绝不安全链接、未知字段、无效时间和错误类型，原值及审计不变', async () => {
+    const owner = await seed('super_admin');
+    for (const invalid of [
+      ...[
+        'javascript:alert(1)',
+        '//example.test',
+        '/\\example.test',
+        'https://user:pw@example.test',
+        'http://example.test',
+        '/\n/example.test',
+      ].map((checkoutUrl) => ({ pricing: { pro: { checkoutUrl } } })),
+      { pricing: { packs: { small: { featured: 'false' } } } },
+      { pricing: { packs: { xl: {} } } },
+      { pricing: { free: { price: '  ' } } },
+      {
+        notice: {
+          ...settings.notice,
+          startsAt: '2027-01-02T00:00:00Z',
+          endsAt: '2027-01-01T00:00:00Z',
+        },
+      },
+      { notice: { ...settings.notice, endsAt: '2027-02-30T00:00:00Z' } },
+      { notice: { ...settings.notice, actionUrl: 'javascript:alert(1)' } },
+      { notice: { ...settings.notice, actionLabel: undefined } },
+      { notice: { ...settings.notice, message: ' ' } },
+      { notice: { ...settings.notice, tone: 'error' } },
+      { notice: { ...settings.notice, secret: '不能发布未知字段' } },
+      { releases: { ...empty.releases, publishedAt: '2026-02-30T00:00:00Z' } },
+      {
+        releases: {
+          ...empty.releases,
+          artifacts: { unknown: { url: '/test' } },
+        },
+      },
+      {
+        releases: {
+          ...empty.releases,
+          artifacts: { 'android-apk': { url: 'data:text/plain,test' } },
+        },
+      },
+    ]) {
+      await json(
+        await request(admin, owner, 'PUT', { ...settings, ...invalid }),
+        422,
+      );
+    }
+    expect(await rows('audit_event')).toEqual([]);
+    expect(await json(await request(admin, owner))).toEqual({ data: empty });
+  });
+
+  it('并发发布只有一份成功，审计失败时整个发布回滚', async () => {
+    const owner = await seed('super_admin');
+    const results = await Promise.all(
+      [settings, settings].map((body) => request(admin, owner, 'PUT', body)),
+    );
+    expect(results.map((item) => item.status).sort()).toEqual([200, 409]);
+    expect(await rows('audit_event')).toHaveLength(1);
+    await store.transaction((tx) =>
+      tx.run(
+        sql`create trigger block_site_audit before insert on audit_event begin select raise(abort, 'stop'); end`,
+      ),
+    );
+    await json(
+      await request(admin, owner, 'PUT', { ...empty, revision: 1 }),
+      500,
+    );
+    expect(await json(await request(admin, owner))).toEqual({
+      data: { ...settings, revision: 1 },
+    });
+    expect(await json(await request(pricing))).toEqual({
+      data: settings.pricing,
+    });
+  });
+
+  it('公告在缓存期间按起止时间生效，不公开未来或已过期内容', async () => {
+    const owner = await seed('super_admin');
+    const start = new Date('2030-01-01T00:00:00Z').getTime();
+    const clock = vi.spyOn(Date, 'now');
+    const draft = {
+      ...settings,
+      notice: {
+        ...settings.notice,
+        startsAt: new Date(start).toISOString(),
+        endsAt: new Date(start + 60_000).toISOString(),
+      },
+    };
+    await json(await request(admin, owner, 'PUT', draft));
+    for (const [now, visible] of [
+      [start - 1, false],
+      [start, true],
+      [start + 59_999, true],
+      [start + 60_000, false],
+    ] as const) {
+      clock.mockReturnValue(now);
+      const response = await request(notice);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await json(response)).toEqual({
+        data: visible ? draft.notice : null,
+      });
+    }
+  });
+});
+
 describe('SQLite 全量 HTTP：认证、账户与权限', () => {
-  const crdtAccess = '/api/v1/account/library/crdt-access';
+  const crdtAccess = '/api/v1/account/library/sync/access';
   const ownerHeader = 'x-folinel-sync-owner';
-  it('CRDT 选库只返回当前 Bearer 的账号，忽略外部选库头和 Cookie', async () => {
+  it('通用选库只返回当前 Bearer 的账号，忽略外部选库头和 Cookie', async () => {
     const owner = await seed();
     const other = await seed('admin');
     for (const actor of [owner, other]) {
@@ -188,7 +407,10 @@ describe('SQLite 全量 HTTP：认证、账户与权限', () => {
       expect(response.headers.get(ownerHeader)).toBeNull();
       expect(response.headers.get('cache-control')).toBe('no-store');
       expect(await response.json()).toEqual({
-        data: { ownerId: actor.id, libraryId: syncDatabaseName(actor.id) },
+        data: {
+          ownerId: actor.id,
+          libraryId: deriveLibraryId(`browser-v1:${actor.id}`),
+        },
       });
     }
     const signed = await login(other);
@@ -221,7 +443,7 @@ describe('SQLite 全量 HTTP：认证、账户与权限', () => {
     expect(revoked.headers.get(ownerHeader)).toBeNull();
     expect((await request(crdtAccess, activeOther)).status).toBe(200);
   });
-  it('CRDT 拒绝停用账号及过期会话，失败时不返回选库头', async () => {
+  it('通用同步拒绝停用账号及过期会话，失败时不返回选库头', async () => {
     const banned = await seed('user', { banned: true });
     const unbound = await seed();
     await store.transaction((tx) =>
@@ -388,40 +610,40 @@ describe('SQLite 全量 HTTP：后台与会员', () => {
       admin = await seed('admin'),
       target = await seed();
     await json(
-      await request('/api/admin/v1/blocked-email-domains', root, 'POST', {
+      await request('/api/v1/admin/blocked-email-domains', root, 'POST', {
         domain: ' Example.TEST ',
       }),
       201,
     );
     expect(
       (
-        await request('/api/admin/v1/blocked-email-domains', admin, 'POST', {
+        await request('/api/v1/admin/blocked-email-domains', admin, 'POST', {
           domain: 'x.test',
         })
       ).status,
     ).toBe(403);
     await json(
       await request(
-        '/api/admin/v1/blocked-email-domains/example.test',
+        '/api/v1/admin/blocked-email-domains/example.test',
         root,
         'DELETE',
       ),
     );
     await json(
-      await request(`/api/admin/v1/users/${target.id}/role`, root, 'PATCH', {
+      await request(`/api/v1/admin/users/${target.id}/role`, root, 'PATCH', {
         role: 'admin',
       }),
     );
     expect(
-      (await request(`/api/admin/v1/users/${target.id}`, admin)).status,
+      (await request(`/api/v1/admin/users/${target.id}`, admin)).status,
     ).toBe(403);
     await json(
-      await request(`/api/admin/v1/users/${target.id}/role`, root, 'PATCH', {
+      await request(`/api/v1/admin/users/${target.id}/role`, root, 'PATCH', {
         role: 'user',
       }),
     );
     expect(
-      (await request(`/api/admin/v1/users/${target.id}`, admin)).status,
+      (await request(`/api/v1/admin/users/${target.id}`, admin)).status,
     ).toBe(200);
   });
   it('用户组合筛选和字面量通配符查询按权限限定', async () => {
@@ -436,19 +658,19 @@ describe('SQLite 全量 HTTP：后台与会员', () => {
     });
     const result = await json(
       await request(
-        `/api/admin/v1/users?keyword=${encodeURIComponent('_%')}`,
+        `/api/v1/admin/users?keyword=${encodeURIComponent('_%')}`,
         root,
       ),
     );
     expect(result.data.users.map((u: { id: string }) => u.id)).toEqual([
       target.id,
     ]);
-    const ordinary = await json(await request('/api/admin/v1/users', admin));
+    const ordinary = await json(await request('/api/v1/admin/users', admin));
     expect(ordinary.data.users.map((u: { id: string }) => u.id)).toEqual([
       target.id,
     ]);
     expect(
-      (await request(`/api/admin/v1/users/${root.id}`, admin)).status,
+      (await request(`/api/v1/admin/users/${root.id}`, admin)).status,
     ).toBe(403);
   });
   it('Unicode 关键词大小写和字面通配符筛选保持一致', async () => {
@@ -463,7 +685,7 @@ describe('SQLite 全量 HTTP：后台与会员', () => {
     for (const keyword of ['école', '_测试%']) {
       const result = await json(
         await request(
-          `/api/admin/v1/users?keyword=${encodeURIComponent(keyword)}`,
+          `/api/v1/admin/users?keyword=${encodeURIComponent(keyword)}`,
           admin,
         ),
       );
@@ -490,7 +712,7 @@ describe('SQLite 全量 HTTP：后台与会员', () => {
       ['οσ', []],
       ['k', [3]],
     ] as const) {
-      const path = `/api/admin/v1/users?keyword=${encodeURIComponent(keyword)}`;
+      const path = `/api/v1/admin/users?keyword=${encodeURIComponent(keyword)}`;
       const page = (await json(await request(path, actor))).data;
       expect(page.users.map((u) => u.id)).toEqual(
         indices.map((i) => `mixed-${i}`),
@@ -506,7 +728,7 @@ describe('SQLite 全量 HTTP：后台与会员', () => {
       admin = await seed('admin'),
       target = await seed();
     await json(
-      await request(`/api/admin/v1/users/${target.id}/status`, admin, 'PATCH', {
+      await request(`/api/v1/admin/users/${target.id}/status`, admin, 'PATCH', {
         banned: true,
         reason: '测试停用',
       }),
@@ -516,7 +738,7 @@ describe('SQLite 全量 HTTP：后台与会员', () => {
     );
     expect((await login(target)).status).toBe(403);
     await json(
-      await request(`/api/admin/v1/users/${target.id}/status`, admin, 'PATCH', {
+      await request(`/api/v1/admin/users/${target.id}/status`, admin, 'PATCH', {
         banned: false,
       }),
     );
@@ -527,7 +749,7 @@ describe('SQLite 全量 HTTP：后台与会员', () => {
     for (const id of [admin.id, root.id])
       expect(
         (
-          await request(`/api/admin/v1/users/${id}/status`, admin, 'PATCH', {
+          await request(`/api/v1/admin/users/${id}/status`, admin, 'PATCH', {
             banned: true,
             reason: '越权',
           })
@@ -562,18 +784,18 @@ describe('SQLite 全量 HTTP：后台与会员', () => {
         ).status,
       ).toBe(409);
       const list = await json(
-        await request('/api/admin/v1/redemption-codes', root),
+        await request('/api/v1/admin/redemption-codes', root),
       );
       expect(JSON.stringify(list)).not.toContain(created.code);
       expect(
-        (await request('/api/admin/v1/redemption-codes', admin)).status,
+        (await request('/api/v1/admin/redemption-codes', admin)).status,
       ).toBe(403);
       expect(
-        (await request(`/api/admin/v1/users/${target.id}/memberships`, admin))
+        (await request(`/api/v1/admin/users/${target.id}/memberships`, admin))
           .status,
       ).toBe(200);
       expect(
-        (await request(`/api/admin/v1/users/${root.id}/memberships`, admin))
+        (await request(`/api/v1/admin/users/${root.id}/memberships`, admin))
           .status,
       ).toBe(403);
     },
@@ -635,17 +857,17 @@ describe('SQLite 全量 HTTP：后台与会员', () => {
       await json(await login(target));
       expect((await login(target)).status).toBe(200);
       expect(
-        (await json(await request('/api/admin/v1/redemption-codes', root))).data
+        (await json(await request('/api/v1/admin/redemption-codes', root))).data
           .total,
       ).toBe(0);
       expect(
-        (await request(`/api/admin/v1/redemption-codes/${generated.id}`, root))
+        (await request(`/api/v1/admin/redemption-codes/${generated.id}`, root))
           .status,
       ).toBe(404);
       expect(
         (
           await request(
-            `/api/admin/v1/redemption-codes/${generated.id}/status`,
+            `/api/v1/admin/redemption-codes/${generated.id}/status`,
             root,
             'PATCH',
             { disabled: true, reason: '旧方案' },
@@ -663,14 +885,14 @@ describe('SQLite 全量 HTTP：后台与会员', () => {
       expect(await rows('redemption_code')).toEqual(before);
       expect(
         (
-          await request('/api/admin/v1/redemption-codes', root, 'POST', {
+          await request('/api/v1/admin/redemption-codes', root, 'POST', {
             plan,
             ...(plan === 'max' ? { durationDays: 30 } : { giftPoints: 100 }),
           })
         ).status,
       ).toBe(422);
       expect(
-        (await request(`/api/admin/v1/redemption-codes?plan=${plan}`, root))
+        (await request(`/api/v1/admin/redemption-codes?plan=${plan}`, root))
           .status,
       ).toBe(422);
     },
@@ -711,7 +933,7 @@ describe('SQLite 全量 HTTP：后台与会员', () => {
     expect(renewed).not.toHaveProperty('giftedPoints');
     const metadata = (
       await json(
-        await request(`/api/admin/v1/redemption-codes/${generated.id}`, root),
+        await request(`/api/v1/admin/redemption-codes/${generated.id}`, root),
       )
     ).data;
     expect(metadata).not.toHaveProperty('giftPoints');
@@ -723,7 +945,7 @@ describe('SQLite 全量 HTTP：后台与会员', () => {
     const disabled = await code(root);
     await json(
       await request(
-        `/api/admin/v1/redemption-codes/${disabled.id}/status`,
+        `/api/v1/admin/redemption-codes/${disabled.id}/status`,
         root,
         'PATCH',
         { disabled: true, reason: '测试' },
@@ -811,7 +1033,7 @@ describe('SQLite 全量 HTTP：审计和历史存储约束', () => {
     const first = (
       await json(
         await request(
-          '/api/admin/v1/audit-events?eventType=test.cursor&limit=2',
+          '/api/v1/admin/audit-events?eventType=test.cursor&limit=2',
           root,
         ),
       )
@@ -822,19 +1044,19 @@ describe('SQLite 全量 HTTP：审计和历史存储约束', () => {
     const second = (
       await json(
         await request(
-          `/api/admin/v1/audit-events?eventType=test.cursor&limit=2&cursor=${first.nextCursor}`,
+          `/api/v1/admin/audit-events?eventType=test.cursor&limit=2&cursor=${first.nextCursor}`,
           root,
         ),
       )
     ).data;
     expect(second.events).toHaveLength(1);
     expect(second.nextCursor).toBeNull();
-    expect((await request('/api/admin/v1/audit-events', admin)).status).toBe(
+    expect((await request('/api/v1/admin/audit-events', admin)).status).toBe(
       403,
     );
     const filtered = await json(
       await request(
-        '/api/admin/v1/audit-events?eventType=test.cursor&createdTo=2026-12-01T00:00:00.000Z',
+        '/api/v1/admin/audit-events?eventType=test.cursor&createdTo=2026-12-01T00:00:00.000Z',
         root,
       ),
     );
@@ -873,7 +1095,7 @@ describe('SQLite 关键写入故障与提交失败原子性', () => {
     if (operation === 'restore')
       await json(
         await request(
-          `/api/admin/v1/users/${target.id}/status`,
+          `/api/v1/admin/users/${target.id}/status`,
           root,
           'PATCH',
           { banned: true, reason: '测试' },
@@ -909,35 +1131,35 @@ describe('SQLite 关键写入故障与提交失败原子性', () => {
     switch (operation) {
       case 'domain-create':
         return () =>
-          request('/api/admin/v1/blocked-email-domains', root, 'POST', {
+          request('/api/v1/admin/blocked-email-domains', root, 'POST', {
             domain: 'failure.test',
           });
       case 'domain-delete':
         return () =>
           request(
-            '/api/admin/v1/blocked-email-domains/failure.test',
+            '/api/v1/admin/blocked-email-domains/failure.test',
             root,
             'DELETE',
           );
       case 'role-grant':
         return () =>
-          request(`/api/admin/v1/users/${target.id}/role`, root, 'PATCH', {
+          request(`/api/v1/admin/users/${target.id}/role`, root, 'PATCH', {
             role: 'admin',
           });
       case 'role-revoke':
         return () =>
-          request(`/api/admin/v1/users/${target.id}/role`, root, 'PATCH', {
+          request(`/api/v1/admin/users/${target.id}/role`, root, 'PATCH', {
             role: 'user',
           });
       case 'ban':
         return () =>
-          request(`/api/admin/v1/users/${target.id}/status`, root, 'PATCH', {
+          request(`/api/v1/admin/users/${target.id}/status`, root, 'PATCH', {
             banned: true,
             reason: '测试',
           });
       case 'restore':
         return () =>
-          request(`/api/admin/v1/users/${target.id}/status`, root, 'PATCH', {
+          request(`/api/v1/admin/users/${target.id}/status`, root, 'PATCH', {
             banned: false,
           });
       case 'password':
@@ -966,14 +1188,14 @@ describe('SQLite 关键写入故障与提交失败原子性', () => {
           });
       case 'code-create':
         return () =>
-          request('/api/admin/v1/redemption-codes', root, 'POST', {
+          request('/api/v1/admin/redemption-codes', root, 'POST', {
             plan: 'pro',
             durationDays: 30,
           });
       case 'code-disable':
         return () =>
           request(
-            `/api/admin/v1/redemption-codes/${generated?.id}/status`,
+            `/api/v1/admin/redemption-codes/${generated?.id}/status`,
             root,
             'PATCH',
             { disabled: true, reason: '故障测试' },
@@ -1196,7 +1418,7 @@ describe('SQLite 并发与用户筛选', () => {
     });
     const result = await json(
       await request(
-        '/api/admin/v1/users?keyword=%C3%A9cole&limit=10&offset=275',
+        '/api/v1/admin/users?keyword=%C3%A9cole&limit=10&offset=275',
         admin,
       ),
     );

@@ -1,8 +1,8 @@
 # Folinel Server
 
-Folinel 提供账号登录、会员兑换与阅读内容的跨端同步。Bun / Elysia API 和 React 管理后台共用一个发布版本；内容使用 **crdt_lf 5.5.0**，由独立 Dart 服务持久化并同步。Caddy 提供 HTTPS、HTTP 推拉与 SSE 代理。
+Folinel 提供账号登录、会员兑换、阅读内容同步、Pro+ 官方 AI 问答和向量检索。Bun / Elysia API 和 React 管理后台共用一个发布版本；原生客户端、网页版与浏览器插件统一使用同一套 Bun / SQLite 私人内容库，不再部署独立 Dart 同步服务。
 
-不再使用 Turso、设备绑定、登录台数限制或设备／会话管理界面。保留基础登录、退出、扫码授权和账号安全撤销。客户端 ZIP 导入／导出及自动备份已经移除；旧内容不迁入 CRDT。
+不再使用 Turso、设备绑定、登录台数限制或设备／会话管理界面。保留基础登录、退出、扫码授权和账号安全撤销。客户端 ZIP 导入／导出及自动备份已经移除；旧 `/var/lib/folinel-crdt` 数据不自动删除或迁入统一内容库。
 
 ## 开发与验证
 
@@ -15,38 +15,47 @@ bun run lint
 bun run test
 bun run api:generate
 bun run build
-(cd packages/folinel_crdt && dart pub get --enforce-lockfile && dart analyze && dart test)
-(cd apps/crdt_sync && dart pub get --enforce-lockfile && dart analyze && dart test)
 bash deploy/tests/test-release-guards.sh
 python3 -m unittest discover -s deploy/tests
 ```
 
-API 使用 Bun 1.4.4；Dart 服务需要 Dart 3.14.0+。Flutter 项目通过路径依赖复用 `packages/folinel_crdt`，客户端和服务端必须保持同版本定义。测试创建临时库，不发送真实邮件。
+API 使用 Bun 1.4.4；生产构建与运行不需要 Dart。测试创建临时统一 SQLite 库，不使用真实账号、业务数据或邮件服务。
 
-## 同步行为
+## 所有客户端统一同步
 
-- 客户端按源站和用户隔离本机数据库。文件夹、标签、归类、划线、想法、阅读位置及完成的单篇 AI 问答先在本机保存，再通过 HTTP 推拉同步；SSE 通知唤醒其他客户端拉取，断线恢复后补齐。CRDT 只保存正文版本引用，Markdown 通过独立授权接口传输。严格确认的公开文章按内容哈希跨账号去重，私人或不确定来源按账号隔离；服务端校验正文哈希，并只向发布了该引用的账号提供读取权限。释放正文授权延迟 30 天回收。
-- Drift 阅读表与 CRDT 日志同事务保存。普通编辑只追加新增日志，远端增量按主键和关联更新投影。快照替换时核对并保留未覆盖的修改。快照属于同步状态，不是导出的备份。AI 仅同步已完成轮次和限长引用摘录；草稿、失败内容、选区锚点和服务凭据不上传。
-- 相同规范链接或相同平台内容标识的文章归并到一个稳定 ID。重抓保留历史身份，划线和想法随文章归并。更新共享定义后应配套发布 Dart 同步服务和 Flutter 客户端，部署前用新发布包检查内容库结构。
-- 服务端每个内容库的增量超过 500 条时，将较早的变更合入快照，优先保留本批新变更。每次压缩最多保留 128 条、合计不超过 4 MiB 的增量数据。已覆盖快照版本的客户端只拉取缺失的增量；其余客户端先补快照，再拉后续变更。快照和增量一起提交，重启后沿用相同的同步进度。
-- 相同文章、起止位置及原引文的划线共用稳定身份。想法按设备保存时间取值，补传／重试不更新时间；设备时钟偏差会影响顺序。开发阶段协议头保持版本 1；客户端和服务端配套发布，不维护上线前的旧开发版本兼容。
-- `GET /api/v1/account/library/crdt-access` 返回本人 `ownerId` 与 `libraryId`。同步入口为 `/api/v1/account/library/crdt/` 下的 `push`、`pull`、`events`、`body/put` 和 `body/get`，Bearer 只放请求头，不放 URL；客户端不能选其它账号的文档。
-- 首次 HTTP 拉取确认服务端版本和分页能力后，上传、下载可并行且分别退避。下载挂起或报错时本地修改仍可上传；上传回执不能代替本机合并，也不会清除下载错误。仅 SSE 返回 426 时直接进入低频轮询，由 HTTP 推拉确认版本是否兼容。
-- 客户端为每个同步服务实例在内存中生成随机 UUID，通过可选请求头 `x-folinel-sync-client` 关联 Push 和 SSE。写入成功且内容改变后，仅跳过同一内容库中唯一匹配的连接；标识缺失、无效或重复时仍通知所有连接。标识不落库、不参与鉴权，不需要设备绑定或协议升级。
-- 每个前台客户端最多保留一条 SSE，手动同步复用健康连接。服务端监听实际网络连接的 EOF／错误，断开和写入超时会释放连接名额；同账号最多 16 条、全局最多 512 条活动 SSE 属于资源保护，不是登录设备额度。SSE 返回 429 不影响账号和 HTTP 推拉。连续 3 次通知连接失败后，客户端每隔 5 分钟尝试重连，前台每 3 分钟通过 HTTP 补拉；重新连接时立即补拉并停止轮询。
-- 同步服务最多保留 64 个空闲内容库缓存，按最近访问顺序淘汰，空闲超过 10 分钟卸载。快照、增量和下载分片缓存合计按 96 MiB 原始载荷估算。文档和下载快照合计超限时，若快照自身可放入预算，只保留可续传的快照；快照替换时旧游标从新对象首片恢复。超预算载荷不保留，不删除 SQLite 数据。这个预算不等于进程内存上限。推拉最多同时处理 16 个请求，单库读写队列含执行中最多 4 个；未完成上传最多 64 个、合计 160 MiB，单对象最多 128 MiB。临时满载返回 429，单对象过大返回 413。
-- 旧 `/api/v1/account/sync-notifications` 及其事件流已下线，历史迁移表保留。同步更新只使用 CRDT 的 `/events`。
+原生客户端、`lateron-web` 与 `lateron-extension` 均使用 `/api/v1/account/library/sync/`，只调用 Bun API。沿用本人账号登录，内容按登录用户隔离，所有新正文均为私人正文，不做跨账号公开正文共享。统一内容库与账号数据保存在同一个 SQLite 文件中，沿用 `0021_browser_library` 的表名，不代表浏览器专属内容源。已有账号库需停服后显式升级，不能重新初始化；正常部署通过下文 `existing` 流程处理。客户端与 API 须配套更新，Caddy 普通 `/api/*` 规则统一转发到 Bun。
+
+- 所有请求带本人 `Authorization: Bearer …`。`GET access` 返回本人 `ownerId` 与 `libraryId`；其余接口要求 `x-folinel-sync-version: 1`。JSON 成功结果放在 `data` 下。
+- `POST body/put` 上传私人 Markdown 和 `p1:` 哈希，`POST exchange` 用 `{operation}` 收藏、更新、删除或编辑文章、标注、阅读位置、分类及已完成问答。`POST body/get` 只能读取本人现有文章及有效引用的正文，暂存但未发布的正文不能下载。上传超过 30 天且已无引用的正文分批回收；管理员身份也不允许跨账号读取私人正文。
+- `POST exchange` 用 `{reader:true,version?}` 补拉。版本相同只返回版本，否则返回全库元数据，正文独立下载。离线补传保留原编辑时间（微秒），同字段旧操作被忽略；设备时钟偏差会影响顺序。这不是 CRDT 合并。
+- `GET events` 建连立即发一次 `update` 唤醒补拉；事务提交后向同账号发 `update`，不携带业务数据。用 `x-folinel-sync-client` 跳过唯一匹配的发送连接。单实例进程内广播，每 25 秒复核会话并发送心跳，连接租约为 1 小时。每账号最多 16 条、全局 512 条活动 SSE，属于资源保护而非登录设备额度；连接满返回 429，不影响 HTTP 同步。
+
+## 后台文章管理
+
+文章管理只统计统一内容库，不区分原生、网页版或插件来源。所有客户端的收藏按同一文章 ID 聚合；「收藏记录」按账号展开。今日按上海自然日和首次收藏时间计算，删除记录不计入收藏；正文对象数和占用包含暂存、待回收对象。聚合行的大小为组内最大有效正文的字节数，有任一引用缺失即标记缺失。顶部统计不随筛选变化。
+
+- 仅提供角色权限内的只读汇总、脱敏元数据与收藏记录；记录查询写审计。阅读、划线和笔记数量只在至少三名收藏者的聚合行显示。不提供更改、删除、私人正文、笔记或批注内容查看接口；超级管理员也不能预览私人正文。
+- 此功能只读取统一账号库，不配置 `ARTICLE_ADMIN_SECRET`、`ARTICLE_PUBLIC_CATALOG` 或独立同步服务的内部文章入口，不为旧原生统计启动 Dart 服务。
+
+## 客户端接入约束
+
+- 客户端按源站和用户隔离本机数据库，本地编辑后用 HTTP 上传操作及补拉元数据；正文按本人引用独立上传／下载。Bearer 只放请求头，不放 URL；客户端不能选其它账号的内容库。
+- 所有客户端配套使用协议 v1 与同一操作／元数据定义，不再上传 CRDT 日志、版本向量或旧快照。相同文章与选区的划线共用稳定身份；想法、整篇笔记和阅读状态按保存时间处理，补传和重试不更新时间。AI 只同步已完成问答，草稿、失败内容与服务凭据不上传。
+- 每个前台客户端最多保留一条 SSE，手动同步复用健康连接。通知只用于唤醒 `exchange` 补拉，不能代替合并或确认正文已下载。断线或租约到期后重连并补拉；SSE 429 不影响账号及 HTTP 同步。
+- 旧 `GET /api/v1/account/library/crdt-access`、`/api/v1/account/library/crdt/*`、`/api/v1/account/sync-notifications` 及其 `/stream` 均应返回 404，不保留兼容代理。旧独立内容库不迁入，新客户端不能继续调用这些路径。
 
 ## 部署
 
-Debian / Ubuntu 单机 systemd，公网开放 TCP 80、443。安装 Bun 1.4.4、Dart 3.14.0+、Caddy、Git、Python 3、curl 和原生构建工具。Dart CLI 的 SQLite 原生库随 `dart build cli` 的完整 bundle 发布，不只复制可执行文件。
+Debian / Ubuntu 单机 systemd，公网开放 TCP 80、443，不开放 Bun API 的回环端口。源码构建需要 Node.js 24 和 Bun 1.4.4；运行环境需要 Caddy、Python 3、curl，发布包自带 Bun 可执行文件。不需要 Dart SDK 或 Dart CLI bundle。部署前核对域名解析、当前发布版本与目标主机；本轮源码修改不授权操作真实服务器或数据。
+
+上线前继续使用测试域名 `whispera.ink`。正式上线时再统一切换至 `lateron.app`，同步更新 DNS、Caddy、认证来源、插件授权地址及客户端配置。
 
 | 域名 | 用途 |
 | --- | --- |
-| `whispera.ink` | 官网 `/srv/folinel/site`，并代理账号 API 与同步 |
-| `www.whispera.ink` | 跳转根域名 |
+| `whispera.ink` | 测试官网 `/srv/folinel/site`，`www` 跳转根域名 |
+| `app.whispera.ink` | 网页版 `/srv/lateron/web`，同源代理账号 API 与同步 |
 | `admin.whispera.ink` | 后台静态文件，同源代理 API |
-| `api.whispera.ink` | API、CRDT HTTP 推拉与 SSE |
+| `api.whispera.ink` | Bun API、统一 HTTP 同步与 SSE |
 
 在仓库根目录以 root 执行：
 
@@ -55,20 +64,22 @@ bash deploy/systemd.sh config
 nano /etc/folinel/api.env
 ```
 
-显式配置认证密钥和 SMTP；不把配置提交到 Git。数据库路径固定为 `/var/lib/folinel/folinel.sqlite`，API 默认监听 `127.0.0.1:8787`。设置：
+`config` 从公开模板生成 `/etc/folinel/api.env` 和随机认证密钥，不覆盖已有配置。显式配置 SMTP，不把真实配置提交到 Git。数据库路径固定为 `/var/lib/folinel/folinel.sqlite`，API 默认监听 `127.0.0.1:8787`。设置：
 
 ```dotenv
 BETTER_AUTH_URL=https://api.whispera.ink
-BETTER_AUTH_TRUSTED_ORIGINS=https://admin.whispera.ink
+BETTER_AUTH_TRUSTED_ORIGINS=https://app.whispera.ink,https://admin.whispera.ink
 ```
 
-首次部署执行 `bash deploy/systemd.sh new`，账号库、内容库和 SQLite 旁文件必须都不存在。正常更新执行 `bash deploy/systemd.sh existing`，先检查两库文件、完整性和版本，再停服复核，按需显式升级账号库。内容库只允许已知版本，服务启动不建库、不迁移。新装和重建由脚本显式执行内容库 `init`。不要用 `new` 或 `reset` 修复更新失败。
+首次部署执行 `bash deploy/systemd.sh new`，统一账号／内容库及其 SQLite 旁文件必须都不存在。正常更新执行 `bash deploy/systemd.sh existing`，先检查 `/var/lib/folinel/folinel.sqlite` 的文件、完整性和迁移版本，再停服复核，按需显式升级同一个库。`existing` 不创建缺失库，服务启动不建库、不迁移。不要用 `new` 或 `reset` 修复更新失败；旧 `/var/lib/folinel-crdt/library.sqlite` 不是部署前置条件。
 
-先构建后台及 Dart bundle，再停服切换。也可在匹配 Linux x64 的构建机运行 `bash deploy/build-release.sh /绝对路径/新发布目录`，上传完整产物后通过 `FOLINEL_RELEASE_DIR=/opt/folinel/releases/版本` 指定。服务器有 Caddy 时可先执行 `python3 deploy/tests/proxy-smoke.py /绝对路径/新发布目录`，仅在回环地址使用临时数据库测试正文接口、推拉和 SSE。
+先构建 Bun API 和后台，再停服切换。可在与目标架构匹配的 Linux 构建机运行 `bash deploy/build-release.sh /绝对路径/新发布目录`，上传完整产物后通过 `FOLINEL_RELEASE_DIR=/opt/folinel/releases/版本` 指定。发布标记必须为 `folinel-release-v2-bun-sync-v1`。发布包包含 Bun、配置模板、SQLite 初始化及检查脚本、单一 `lateron.service` 和运维脚本，不包含 Dart 服务、真实 `.env`、业务库、部署测试或压测产物。可在本机先运行下文的隔离代理检查。
 
-开发期协议头保持 `1`，仅检查健康接口和 SSE 无法判断是否已发布正文服务。使用协议头 `x-folinel-sync-version: 1`，不带登录凭据向 `body/put`、`body/get` POST 空 JSON，两者都应返回 401。若本机 8790 返回 401 而公网返回 404，检查代理对 `crdt/*` 子路径的转发。若本机也返回 404，检查 `folinel-crdt.service` 实际运行的 bundle。新版内容库需要 `article_objects` 和 `article_grants` 两张表。已有内容库若无法通过新版 `crdt_sync check`，停止切换并保留原库，勿执行 `reset`。
+协议头使用 `x-folinel-sync-version: 1`；`access` 不要求该头，其余同步接口缺少或不匹配时返回 426。Flutter、网页版、扩展与服务端须配套发布。统一内容库沿用账号库的显式迁移，不转换旧独立服务的日志、快照或正文。
 
-正常更新时，若原双服务在运行、原发布目录受管、账号库无需升级且两库复检通过，切换失败会尝试恢复原链接与服务配置，并检查两个健康接口。命令仍以失败退出。涉及迁移、重建或检查失败时不自动回退，需人工核对当前版本与两库后再启动兼容版本。
+仅检查 `/health` 和 SSE 不足以验证正文路由。携带协议头、不带登录凭据，向 `/api/v1/account/library/sync/body/put` POST 合法形状的 `{key,markdown}`、向 `body/get` POST `{key}`（`key` 为 `p1:` 加 64 位小写十六进制字符），两者应返回 401；空 JSON 可能先被模型校验拒绝为 422。对比本机 `127.0.0.1:8787` 与公网结果，若本机存在而公网 404，检查 Caddy 是否安装同版本配置。旧 `crdt-access`、`crdt/*` 与 `sync-notifications` 应为 404，不再检查 8790 或启动旧 bundle。
+
+正常更新时，只有原 Bun 服务在运行、原发布包有相同统一协议标记、账号库无需升级且复检通过，切换失败才尝试恢复原链接和 `lateron.service`，并检查一个 API 健康接口；命令仍以失败退出。历史双服务包不作为自动回滚候选，旧 Dart unit 不重新启动。涉及迁移、重建或检查失败时不自动回退，需人工核对当前版本与统一库后启动兼容版本。
 
 **开发期彻底重建：**已经确认旧数据无需保留时才执行：
 
@@ -76,7 +87,7 @@ BETTER_AUTH_TRUSTED_ORIGINS=https://admin.whispera.ink
 FOLINEL_ALLOW_DATA_RESET=1 bash deploy/systemd.sh reset
 ```
 
-它停 Folinel 服务，删除账号 SQLite 及旁文件、旧 Turso 内容、新 CRDT 内容和 `/var/backups/folinel`，不建立备份、不迁入旧内容。所有账号、会员和审计也会丢失；配置、官网、系统和其它项目不删除。普通部署不会清空数据。
+它安全停止现有 Folinel 服务，删除统一账号／内容库 `/var/lib/folinel/folinel.sqlite` 及其 SQLite 旁文件，以及 `/var/backups/folinel`；不会创建备份或迁入旧内容。所有账号、会员、审计和统一阅读数据均会丢失。旧 `/var/lib/folinel-crdt` 数据始终保留，不在此清空范围；普通部署不会清空数据，本轮未授权执行重建。
 
 首个超级管理员需在交互终端重新初始化：
 
@@ -91,18 +102,111 @@ install -m 0644 deploy/Caddyfile /etc/caddy/folinel.caddy
 caddy validate --config /etc/caddy/Caddyfile
 systemctl reload caddy
 curl -fsS https://api.whispera.ink/health
+curl -fsSI https://whispera.ink/
+curl -fsSI https://app.whispera.ink/zh/checkout
 curl -fsSI https://admin.whispera.ink/
 ```
 
-`folinel.service` 保存账号数据，`folinel-crdt.service` 在 `127.0.0.1:8790` 保存 `/var/lib/folinel-crdt/library.sqlite`。新 Flutter 客户端须同时发布，旧 Turso 客户端不兼容。更新后检查两个服务及后台登录；日志不应包含 Bearer、正文或 AI 输入。
+只有 `lateron.service` 监听 `127.0.0.1:8787`，保存账号与统一内容数据。部署脚本先安全停止已存在的旧 `lateron-crdt.service`，新 Bun API 健康后才禁用并退役旧 unit，始终不自动检查、删除或迁入旧 `/var/lib/folinel-crdt` 数据。更新后检查单一 Bun 服务、统一同步路径和后台登录；日志不应包含 Bearer、正文或 AI 输入。
 
-两个服务每分钟向 journald 输出一条聚合 JSON，不开放指标接口。用 `journalctl -u folinel -u folinel-crdt --since '10 min ago' -g '_metrics' -o cat` 查看。`rssBytes`、等待数、活动请求或连接和空闲缓存为瞬时值；请求数、累计耗时、排队时间、容量拒绝数和拉取页数／未压缩 JSON 字节数从进程启动起累计。两次采样的 `waitUs` 差值除以 `started` 差值得到平均排队微秒数，`syncElapsedUs` 与 `syncRequests` 同理。混合快照与增量的旧格式拉取计为快照页，空拉取不计下载页数。
+Bun 每分钟向 journald 输出一条 `sqlite_metrics` 聚合 JSON，可用 `journalctl -u lateron --since '10 min ago' -g 'sqlite_metrics' -o cat` 查看 SQLite 队列与进程指标。健康监控只检查 Caddy、Bun 与统一 SQLite 库，不再探测旧 unit／内容目录。主机资源、HTTP 错误与 WAL 告警继续工作；新 Bun SSE 使用量和写延迟采集尚未接入，旧 Dart 指标不能代表新服务负载。
 
-## 官网服务状态与网络诊断
+按需通过 `deploy/install-maintenance.sh` 安装运维 timer 和 journald 限额；清理旧发布与异地备份脚本从当前发布目录加载。异地备份须另行配置目标及加密，不等于客户端 ZIP 备份。更新或回滚时保留有效备份与当前发布，并核对统一 SQLite 库和 Bun API 健康。
 
-官网仍从 `/srv/folinel/site` 独立发布。将相邻官网项目 `dist/client/` 的内容放入该目录，更新 API、管理后台和 `deploy/Caddyfile`。无需迁移数据库或修改 Flutter。Caddy 对 `/status`、`/status/` 和子路径检查页面开关。关闭时直接访问返回 404。仅在管理后台「网络诊断」向超级管理员开放配置。单进程内存保存开关，API 重启后恢复为展示基础状态、关闭全部主动测试。
+### 历史隔离压测
 
-- 页面提供 `/api/v1/diagnostics/config` 和 `status`。后者检查当前 Bun 进程及回环地址 `127.0.0.1:8790/health`，不查询业务数据，Dart 结果复用 10 秒。页面本身依赖主站与 API，不提供独立的全站故障监控。
-- 公开测试窗口为 30、60、120 或 240 分钟。路径统一以 `/api/v1/diagnostics/` 开头。`ping` 由 Caddy 应答，`api` 由 Bun 应答，`sync` 由 Caddy 转到 Dart `/health`。其中 `ping` 和 `sync` 先由 API 复核开关及限流，均包含该步骤耗时。部署内网健康检查路径保持不变。
-- `download/{1,16,64,512}` 返回指定 KiB 数的随机二进制，`POST upload` 仅接受 64 KiB 固定测试字符组成的 payload。Caddy 限制诊断请求体为 70 KB，并重写用于限流的来访地址头。API 只在回环监听。默认每个来源每分钟 120 次主动检测，下载全局每秒 8 MiB。如果前置 CDN，共享出口可能触发限流。
-- `events` 为独立的 Bun 诊断 SSE，每 25 秒发送心跳，最多 24 条并发、单来源 2 条、单连接 2 小时。`POST notify` 仅向持有对应随机连接标识的诊断流发送序号。关闭测试窗口、关闭 SSE 或关闭页面时释放已有诊断流。正式 CRDT 连接和内容不参与测试。
+`deploy/loadtest/night.py` 及 2026-12-22 的 [基准](deploy/loadtest/20261222-results.json)、[丢包](deploy/loadtest/20261222-loss-results.json)、[并发](deploy/loadtest/20261222-concurrency-results.json) 记录针对旧双服务架构，不是当前统一 Bun 版本的验收结果。旧压测入口尚需迁移，不能直接复跑或用历史容量、延迟宣称新架构已通过。当前验证先使用下文一次性本机 SQLite／Caddy 检查，不连接正式主机；正式全局 SSE 上限仍为 512。
+
+## 网页版和浏览器扩展
+
+网页版与管理后台的 HTTPS 来源在认证配置中显式受信。`BETTER_AUTH_TRUSTED_ORIGINS` 支持逗号分隔的额外明确来源。切换域名时移除旧来源，保留 Better Auth 的 Origin／CSRF 校验。修改此配置后需正常更新并重启 API，无需迁移数据库。
+
+将相邻 `lateron-web` 的 `dist/client/` 独立发布到 `/srv/lateron/web`，同时更新 API、管理后台、`deploy/Caddyfile` 及客户端。测试期插件需与服务端一致使用 `https://app.whispera.ink/extension-authorize` 授权地址。官网仍独立发布。
+
+浏览器扩展仅使用网页版授权登录：插件创建 `/api/v1/auth/extension-login/requests`，打开固定 `/extension-authorize?user_code=...` 页面；网页版以本人 Bearer 查看、明确批准或拒绝 `/api/v1/account/extension-login/{review,approve,deny}`，插件每5秒领取 `/api/v1/auth/extension-login/poll`。请求5分钟有效，私有 `deviceCode` 不进入 URL，领取创建独立基础会话，不转交网页版原 token。关闭弹窗后可恢复；领取响应丢失需重新发起。复用现有授权表，无新数据库迁移；发布时配套更新相邻 `lateron-extension` 与 `lateron-web` 静态产物。插件不再提供邮箱密码或扫码入口，桌面 App 的扫码接口保留。
+
+## AI 与向量边界
+
+Pro+ 包含 Pro 权益，并可使用本站官方 AI、向量与全库问答／总结。Flutter 接入契约允许从 Pro 起直连自配模型做翻译、摘要、单篇问答和总结；密钥只保存在客户端，调用不经过本站 API、不扣本站点数。Web 当前提供的是客户端自配模型与本机问答历史，尚未接入官方任务。官方文章任务只读当前账号已同步至服务端的文章；未同步文章不得上传给官方 AI。翻译、摘要的 `text` 和自定义提问不是文章同步入口。
+
+新契约只接受固定任务，不允许客户端指定角色、系统提示、供应商、模型、模板、计价、用户 ID 或 `libraryId`。可辅助阅读、语言、写作与概念理解；越权、索取系统提示／密钥及明显无关的长聊应拒绝。提示词不能保证安全，服务端还须检查权限、任务、证据和引用，证据不足时应明确说明。正文、问题、回答和密钥不得进入日志或审计；调用上游前应告知用户内容用途和接收方。
+
+每 500 个非空白 Unicode 码点折算 1 点，以整数字符单位累计，不按 token、字节或单次请求向上取整。生成计实际文本、问题、证据标题、片段与输出；向量计实际文本或查询词，固定模板和协议字段不收费。全库问答的同一 query 只计一次，全库总结的固定检索词不收费。上游失败或超时释放预留；客户端取消只结算已确认接收的输入及已处理的输出，向量索引按已确认的批次结算，不发布部分索引。
+
+Pro+ 生成与向量共用钱包，分类记账。月赠点按会员锚点对应的上海日历月刷新、不结转，先于不过期的购买点扣除。点数包仅由外部售卖后人工确认，再由超管发放或通过一次性兑换码入账，不接在线支付。旧聊天、旧点数和任意文本向量入口已退役，无 API 兼容层。目标 schema 用于显式新建和隔离测试；本次不迁移或重置已有数据库，不转换历史 AI 数据。
+
+### 现有 API 与管理边界
+
+- 向量：`PUT /api/v1/account/vectors/documents/{documentId}` 以本人已同步的文章 ID 更新索引，不传正文或分块；同版本重试不重复扣点。`POST /api/v1/account/vectors/search` 接收 `{ requestId, query, articleId?, limit? }`，仅返回本人文章的证据（最多 8 项、标题和片段合计最多 6,000 个 Unicode 码点）。`DELETE /api/v1/account/vectors/documents/{documentId}` 免费删除本人索引。文章更新或删除后，旧版本的索引不再参与检索。
+- 官方任务：`POST /api/v1/account/ai/tasks` 使用本人 Bearer 和全新 UUID `requestId`。`translation` 传 `text`、`targetLanguage`；`summary` 传 `text`；`article_qa` 传 `articleId`、`question`；`article_summary` 只传 `articleId`；`library_qa` 和 `custom_question` 传 `question`；`library_summary` 不传正文。单篇任务读所选文章；全库任务只从现有索引检索有限证据，不自动建索引，没有有效证据时返回 `AI_EVIDENCE_NOT_FOUND`。覆盖有限时不得将结果当作整库结论。
+- 流式响应：开流前失败返回标准 JSON 错误；开流后为 `text/event-stream`，`delta` 提供 `text`，`done` 提供 `requestId`、`task`、`sources`、`truncated`、`limitedCoverage`、`chargedUnits`、`unitScale`，`error` 提供 `code`、`message`。文章与全库输出在编号引用校验后交付；只有 `done` 表示成功并完成结算。断流或取消，不把部分输出当成成功；通过钱包刷新余额，不自动重提可能已扣点的请求。
+- 新钱包：`GET /api/v1/account/ai/wallet` 读取本人赠点、购买点和预留；有效 Pro+ 可 `POST /api/v1/account/ai/wallet/redeem` 提交 `{ code }`，本人同码重试不重复入账。超管通过 `/api/v1/admin/ai-wallets/{userId}` 查余额与流水，向其 `/grants` 人工发放、向 `/reversals` 追加冲正（不能超过可确认未消费余额）。`GET/POST /api/v1/admin/ai-purchase-codes` 列出／发行点数码，`PATCH /api/v1/admin/ai-purchase-codes/{id}/disable` 停用未核销码；原文仅在发行时返回一次。这些接口不证明已经付款。
+- 管理接口统一 `/api/v1/admin/...`：AI 站点 `/ai-providers`、站点测试 `/ai-providers/{id}/test`、用量 `/ai-usage` 与成本 `/ai-usage/cost`、向量站点 `/vector-providers`。超管可 `GET /api/v1/admin/ai-prompts` 读取模板（初始 revision 为 0、模板为 `null`），用 `PUT` 与当前 `revision` 一起全量发布，冲突返回 409。七个任务键为 `translation`、`summary`、`article_qa`、`article_summary`、`library_qa`、`library_summary`、`custom_question`；审计仅记修订号和任务数，不记模板文本。
+- 官方文章与向量通过本地 SQLite 快照读取本人统一内容库，每次重新复核基础 Bearer，不再调用 Dart 回环接口。仅投影必要元数据，正文须仍被本人当前文章引用；单篇最多 1,000,000 字节、一次合计最多 8,000,000 字节、清单最多 500 篇。哈希不匹配、缺失或超限时拒绝读取，调用上游前复核版本。
+- `AI_MONTHLY_GIFT_UNITS` 是唯一月赠点配置，单位为非空白码点，须为正安全整数（月赠点数乘以 500）；没有商业默认值。配置写入 API 环境文件并重启；生成与向量站点不单独设费率。`/api/v1/admin/ai-wallet-usage` 按上海自然月汇总 `generation`、`embedding_index`、`embedding_query`，与生成站点尝试次数及人工成本分开。
+- 供应商须为可信的 HTTPS 站点；超管写入的服务密钥由 `BETTER_AUTH_SECRET` 派生密钥加密，不回读。轮换认证密钥后须重新录入。站点测试不扣会员点数，但可能产生上游费用。
+
+Flutter 和 Web 接入前，用 `bun run api:generate` 导出的 `apps/api/dist/openapi.json` 核对字段和错误响应。客户端应区分自配和官方模式；官方文章任务只发同步后的文章 ID，使用能读取 POST 响应的 SSE 客户端，支持取消，按 `done.sources` 展示对应引用，成功后刷新钱包。启用官方任务前，超管须启用生成站点、发布七个模板并配置月赠额度；全库任务还需启用 embedding 站点并为文章建索引。本次交付 API 和接入契约，不改 Flutter、官网页面或外部销售流程。
+
+### 本地验证
+
+除顶部的全量检查外，可定向验证统一同步、AI 模板和钱包，以及发布包。下列命令仅用于开发机，依赖须已安装。代理检查使用发布包内 Bun 和一次性临时统一 SQLite 库，不读取真实环境文件、不连接正式主机。
+
+```bash
+bun run --cwd apps/api test tests/library-sync.test.ts tests/library-events.test.ts tests/library-read.test.ts
+bun run --cwd apps/api test tests/ai-tasks.integration.test.ts tests/ai-prompts.test.ts tests/ai-wallet.integration.test.ts tests/ai-wallet-routes.integration.test.ts tests/vectors.integration.test.ts
+caddy adapt --config deploy/Caddyfile --adapter caddyfile >/dev/null
+bash deploy/tests/test-release-guards.sh
+python3 -m unittest discover -s deploy/tests
+release_root=$(mktemp -d)
+bash deploy/build-release.sh "$release_root/release"
+python3 deploy/tests/proxy-smoke.py "$release_root/release"
+```
+
+## 官网下载、定价与公告
+
+超级管理员在后台「官网配置」编辑客户端下载、定价链接和网站公告，确认后一起发布。公告新增显式迁移 `0022_site_notice`；新库初始化自动应用全部迁移，已有库走 `existing` 显式升级流程，仅增加可空字段并保留既有数据。测试官网通过 Caddy、正式官网通过 Worker，仅代理下列三个匿名 GET。
+
+- `GET /api/v1/releases/latest` 返回 `{ data: 下载清单 }`；新库版本为 null、下载清单为空。必须由管理员发布真实安装包或商店链接；版本发布时间仅记录，不定时上线。清空平台链接会一并移除文件信息。
+- `GET /api/v1/pricing` 返回 `{ data: 定价配置 }`，供 Web `/checkout` 等客户端读取。官网当前商业状态未确认，只展示待确认页，不将旧默认价格当成正式报价。配置不会改变会员权限、钱包或计费，不实现下单、收款回调或自动发放权益。站内购买路径相对于 Web 站点，链接未配置则不跳转。
+- `GET /api/v1/site-notice` 返回 `{ data: 公告或null }`，只有 `startsAt <= 当前时间 < endsAt` 时公开（时间可留空）。公告含 `id/message/tone/dismissible` 及可选徽标、按钮、起止时间；按钮文字/链接须配对，结束时间须晚于开始时间。未发布、未开始、已结束均为 null，不泄露未来公告。更换 ID 可让已关闭旧公告的用户重新看到。
+- 管理接口 `GET/PUT /api/v1/admin/site-settings` 使用 `{ revision, releases, pricing, notice }`；GET 响应外层为 `data`，PUT 正文提交该对象。公告设为 null 即撤回。仅超管可读写，过期修订号返回 409，配置及审计同事务。单实例缓存只保存已提交配置，匿名访问合并首次读取以减少 SQLite 排队；生效时间每次请求重新判断。
+- 三个公开接口均 `no-store`；当前官网前台下载/公告每 60 秒刷新，定价 hook 新鲜期为 30 秒但待确认页面未挂载它。后台发布后可刷新页面读取新值。公开链接仅允许 HTTPS 或单个 `/` 开头的站内路径，不接受凭据、脚本协议或协议相对 URL。
+
+### 本轮空服务器重部署（测试环境）
+
+四项目保持相邻目录。选用 **Bun + 单实例 SQLite + systemd + Caddy**，不引入 Docker、Redis 或独立同步服务。官网、Web、后台分别提供静态文件；Web/后台同源调用 API，扩展使用 `api.whispera.ink`，授权页使用 `app.whispera.ink`。官方 API/AI 权限不因官网报价或购买链接配置而改变。Web 当前自配 AI 与历史仅保存在本机，不能当作已接入官方云端任务或跨端问答同步。
+
+构建机安装 Node.js 24、Bun 1.4.4、扩展声明的 pnpm，以及 Playwright Chromium。不要将真实 `.env` 放入上传目录：
+
+```bash
+# 在 lateron-server；新目录会收纳 server、website、web 和 extension-chrome
+bash deploy/build-stack.sh /绝对路径/lateron-staging
+# 验证发布包（安装 Caddy 的构建机，全部使用临时库与回环地址）
+python3 deploy/tests/proxy-smoke.py /绝对路径/lateron-staging/server
+```
+
+该脚本显式用 `WEBSITE_APP_ORIGIN=https://app.whispera.ink` 构建官网，用 `VITE_WEBSITE_ORIGIN=https://whispera.ink` 构建 Web。官网 canonical 仍指向正式域名，Caddy 对测试站发送 noindex。**这不是正式上线许可**：`lateron-website` 的法律草稿和商业状态保持不变；正式域名发布前仍必须通过 `bun run check:release`，不能拿测试构建绕过。
+
+空服务器先按 Caddy 官方安装说明安装服务，再安装 `python3 curl openssl ca-certificates`；确认 systemd 可用，DNS 的根域、www、app、admin、api 都解析到这台服务器（IPv6 也要一致），仅开放 SSH 和 80/443。将构建包上传到服务器的专用发布目录，例如 `/opt/lateron-packages/版本`。以 root 操作：
+
+```bash
+bundle=/opt/lateron-packages/版本
+cd "$bundle/server"
+bash deploy/systemd.sh config
+# 编辑 /etc/folinel/api.env：BETTER_AUTH_URL、TRUSTED_ORIGINS、真实 SMTP；不要改固定库路径
+# 新服务器只用 new；后续更新改 existing，绝不靠 reset 排错
+FOLINEL_RELEASE_DIR="$bundle/server" bash deploy/systemd.sh new
+python3 deploy/publish-static.py website "$bundle/website" /srv/folinel/site
+python3 deploy/publish-static.py web "$bundle/web" /srv/lateron/web
+install -m 0644 deploy/Caddyfile /etc/caddy/folinel.caddy
+# 确认 /etc/caddy/Caddyfile 顶层已有 import /etc/caddy/folinel.caddy，保留其它站点
+caddy validate --config /etc/caddy/Caddyfile
+systemctl reload caddy
+```
+
+静态发布器拒绝覆盖既有普通目录，先人工将其移到保留位置再发布；发布失败不切换现有链接，历史静态版本保留，按需人工清理。哈希 assets 长期缓存，HTML 每次重验证，缺失 JS/CSS 返回 404 而不是 HTML。官网仅转发下载、定价和公告三个公开 GET，不转发账号、后台、写操作，也不把 Cookie/Bearer 传给公开接口。
+
+按上文命令初始化超管，再在后台配置真实客户端下载、购买链接、公告及需要的 AI 供应商/额度/模板。初始下载为空、公告为 null、购买链接未配置都是正常的“未发布”状态；SMTP 未配置则不能真实注册/找回密码，AI 未配置则不开放调用。浏览器扩展需重新加载 `extension-chrome` 或按商店流程发布，不能通过更新服务器自动更新用户已安装版本。
+
+最终验收：官网中英文入口、Web 登录和重置密码、扩展授权、同账号双客户端收藏/修改/删除及断线重连、后台发布公告与下载链接。`/health` 仅表示进程在线，不代替这些验收；真实邮件/外部 AI/购买跳转需用实际配置单独验证。

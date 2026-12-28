@@ -1,11 +1,7 @@
 import { and, asc, eq, inArray } from 'drizzle-orm';
 import type { SqliteExecutor, SqliteTransaction } from '../db/sqlite/client';
 import { session, user } from '../db/sqlite/schema';
-import {
-  auth,
-  type createTransactionAuth,
-  readTransactionSession,
-} from './config';
+import { auth, createTransactionAuth, readTransactionSession } from './config';
 
 type ScopedAuth = ReturnType<typeof createTransactionAuth>;
 export type AuthSession = NonNullable<
@@ -75,9 +71,18 @@ export async function requireAdminSession(
   permissions: {
     user?: Array<'list' | 'get' | 'ban'>;
     auditEvent?: Array<'list'>;
+    article?: Array<'list' | 'inspect'>;
+    siteSettings?: Array<'read' | 'publish'>;
+    vectorProvider?: Array<'read' | 'publish'>;
+    aiProvider?: Array<'read' | 'publish' | 'test'>;
+    opsAlert?: Array<'read' | 'publish' | 'test'>;
+    opsBackup?: Array<'read' | 'publish' | 'test' | 'run'>;
+    opsMetrics?: Array<'read'>;
     session?: Array<'list' | 'revoke'>;
     membership?: Array<'get'>;
     redemptionCode?: Array<'create' | 'list' | 'get' | 'disable'>;
+    aiPrompt?: Array<'read' | 'publish'>;
+    aiWallet?: Array<'read' | 'manage'>;
   },
 ) {
   const current = await requireAccountSession(
@@ -95,6 +100,22 @@ export async function requireAdminSession(
   });
   if (!allowed.success) throw new AccessRejected('forbidden');
   return current;
+}
+
+export async function requireSuperAdminPermission(
+  tx: SqliteTransaction,
+  actor: ManagementInput,
+  permissions: Parameters<typeof requireAdminSession>[2],
+) {
+  const scoped = createTransactionAuth(tx, {
+    readOnlySession: true,
+    disableVerificationCleanup: true,
+  });
+  const current = await requireAdminSession(scoped, actor, permissions);
+  if (current.user.role !== 'super_admin') {
+    throw new AccessRejected('forbidden');
+  }
+  return current.user;
 }
 
 export function canViewUser(

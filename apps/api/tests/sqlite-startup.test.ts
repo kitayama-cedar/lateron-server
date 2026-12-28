@@ -48,6 +48,22 @@ describe('SQLite 启动版本检查只读且不自动迁移', () => {
     "update __drizzle_migrations set hash='wrong'",
     'drop table sync_notification_state',
     'drop table device_code',
+    'drop table site_settings',
+    'drop table vector_provider',
+    'drop table vector_provider_usage',
+    'drop table vector_document',
+    'drop table vector_settings',
+    'drop table ai_provider',
+    'drop table ai_provider_usage',
+    'drop table ai_settings',
+    'drop table alert_settings',
+    'drop table alert_channel',
+    'drop table ai_wallet',
+    'drop table backup_settings',
+    'alter table ai_settings drop column max_output',
+    'alter table ai_provider drop column paused',
+    'alter table vector_provider drop column cooldown_until',
+    'alter table site_settings drop column notice',
   ])('不完整结构明确拒绝：%s', async (statement) => {
     await store.transaction(async (tx) => {
       await tx.run(sql.raw(statement));
@@ -108,8 +124,70 @@ const oldContentTables = () =>
     ),
   );
 
-it.each([3, 4, 5, 6, 7, 8])(
-  '从 000%i 显式升级保留域名和账号的通知版本',
+it('0022 公告迁移保留既有官网配置、修订号和账号', async () => {
+  await openPreviousVersion(21);
+  await store.transaction(async (tx) => {
+    await tx.run(
+      sql`insert into site_settings (id,revision,releases,pricing) values (1,7,'{"version":null,"artifacts":{}}','{}')`,
+    );
+    await tx.run(
+      sql`insert into user(id,name,email) values ('owner','测试','owner@example.test')`,
+    );
+  });
+  await expect(assertSqliteSchemaCurrent(store)).rejects.toThrow();
+  expect(await upgradeSqliteDatabase(path)).toBe(true);
+  await assertSqliteSchemaCurrent(store);
+  expect(
+    await store.transaction((tx) =>
+      tx.all(sql`select revision,releases,pricing,notice from site_settings`),
+    ),
+  ).toEqual([
+    {
+      revision: 7,
+      releases: '{"version":null,"artifacts":{}}',
+      pricing: '{}',
+      notice: null,
+    },
+  ]);
+  expect(
+    await store.transaction((tx) => tx.all(sql`select id from user`)),
+  ).toEqual([{ id: 'owner' }]);
+  expect(await upgradeSqliteDatabase(path)).toBe(false);
+});
+
+it('升级 0014 保留生成模型和站点，移除已废弃费率列并补齐向量暂停列', async () => {
+  await openPreviousVersion(14);
+  const id = randomUUID();
+  await store.transaction(async (tx) => {
+    await tx.run(
+      sql`insert into ai_settings (id, revision, enabled, model) values (1, 3, 0, 'example')`,
+    );
+    await tx.run(
+      sql`insert into ai_provider (id,name,base_url,model,encrypted_api_key,priority,timeout_ms,enabled) values (${id},'测试','https://example.test/v1','example','fixture',1,8000,1)`,
+    );
+  });
+  expect(await upgradeSqliteDatabase(path)).toBe(true);
+  await assertSqliteSchemaCurrent(store);
+  expect(
+    await store.transaction((tx) =>
+      tx.all(sql`select revision,model,concurrency from ai_settings`),
+    ),
+  ).toEqual([
+    {
+      revision: 3,
+      model: 'example',
+      concurrency: 2,
+    },
+  ]);
+  expect(
+    await store.transaction((tx) =>
+      tx.all(sql`select id,paused,cooldown_until from ai_provider`),
+    ),
+  ).toEqual([{ id, paused: 0, cooldown_until: null }]);
+});
+
+it.each([3, 4, 5, 6, 7, 8, 11, 13, 14, 15, 19])(
+  '从迁移 %i 显式升级保留域名和账号的通知版本',
   async (version) => {
     await openPreviousVersion(version);
     await store.transaction(async (tx) => {
@@ -202,7 +280,6 @@ it('从 0009 删除旧内容与设备结构；账号、基础会话、会员、�
         'membership',
         'audit_event',
         'ai_subscription',
-        'ai_period',
         'sync_notification_state',
       ])
         records[table] =
@@ -221,4 +298,11 @@ it('从 0009 删除旧内容与设备结构；账号、基础会话、会员、�
   await assertSqliteSchemaCurrent(store);
   expect(await oldContentTables()).toEqual([]);
   expect(await accountRecords()).toEqual(before);
+  expect(
+    await store.transaction((tx) =>
+      tx.all(
+        sql`select name from sqlite_schema where type='table' and name in ('ai_period','ai_request','ai_ledger','vector_request')`,
+      ),
+    ),
+  ).toEqual([]);
 });

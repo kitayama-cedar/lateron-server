@@ -1,43 +1,28 @@
-# API 与两个同源代理共享压缩规则；SSE 直接转发。
+# 生产访问日志不记录请求或响应头，也不保留 URL 查询串。
+(folinel_access_log) {
+	log {
+		output file /var/log/caddy/folinel-access.log {
+			roll_size 50MiB
+			roll_keep 5
+			roll_keep_for 168h
+		}
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				resp_headers delete
+				request>uri regexp \?.* ""
+			}
+		}
+	}
+}
+
+# API 与所有同源代理共用 Bun 后端；只压缩 JSON，显式排除 SSE（包括错误响应）。
 (folinel_api) {
-	@probes path /api/v1/diagnostics/*
-	handle @probes {
-		route {
-			header Cache-Control "no-store"
-			request_header X-Folinel-Probe-Ip {remote_host}
-			request_body {
-				max_size 70KB
-			}
-			@controlled path /api/v1/diagnostics/ping /api/v1/diagnostics/sync
-			forward_auth @controlled 127.0.0.1:8787 {
-				uri /api/v1/diagnostics/allow
-			}
-			respond /api/v1/diagnostics/ping "ok" 200
-			@syncProbe path /api/v1/diagnostics/sync
-			handle @syncProbe {
-				rewrite * /health
-				reverse_proxy 127.0.0.1:8790 {
-					header_up -Authorization
-					header_up -Cookie
-				}
-			}
-			reverse_proxy 127.0.0.1:8787
-		}
+	@apiJson {
+		path /api/*
+		not path /api/v1/account/library/sync/events
 	}
-	@crdt path /api/v1/account/library/crdt /api/v1/account/library/crdt/*
-	handle @crdt {
-		@crdtCompress {
-			not path /api/v1/account/library/crdt/events
-		}
-		encode @crdtCompress gzip {
-			minimum_length 512
-			match {
-				header Content-Type application/json*
-			}
-		}
-		reverse_proxy 127.0.0.1:8790
-	}
-	@apiJson path /api/*
 	encode @apiJson gzip {
 		minimum_length 512
 		match {
@@ -49,41 +34,84 @@
 	}
 }
 
+# 仅构建器生成的哈希文件长期缓存，HTML/缺失资源不进入永久缓存。
+(lateron_static) {
+	encode zstd gzip
+	header X-Content-Type-Options nosniff
+	header Referrer-Policy no-referrer
+	header Cache-Control "no-cache"
+	@hashed {
+		path_regexp hashed ^/assets/[^/]+-[A-Za-z0-9_-]{8,}\.(js|css|woff2?|png|webp|svg)$
+		file {path}
+	}
+	header @hashed >Cache-Control "public, max-age=31536000, immutable"
+}
+
 api.whispera.ink {
+	import folinel_access_log
 	handle {
 		import folinel_api
 	}
 }
 
 admin.whispera.ink {
+	import folinel_access_log
 	@backend path /api /api/*
 	handle @backend {
 		import folinel_api
 	}
 	handle {
 		root * /opt/folinel/current/apps/admin/dist
+		import lateron_static
+		header X-Robots-Tag "noindex, nofollow"
+		file_server
+	}
+}
+
+app.whispera.ink {
+	import folinel_access_log
+	# 账号服务与内容同步；其余路径由网页版独立发布。
+	@backend path /api /api/* /health
+	handle @backend {
+		import folinel_api
+	}
+	handle {
+		root * /srv/lateron/web
+		import lateron_static
+		header X-Robots-Tag "noindex, nofollow"
+		try_files {path}/index.html {path}
 		file_server
 	}
 }
 
 whispera.ink {
-	@status path /status /status/*
-	handle @status {
-		root * /srv/folinel/site
-		header Cache-Control "no-store"
-		forward_auth 127.0.0.1:8787 {
-			uri /api/v1/diagnostics/page
-		}
-		rewrite /status /status/index.html
-		file_server
+	import folinel_access_log
+	# 官网只透传公开配置，不暴露账号、后台或写接口。
+	@publicConfig {
+		method GET
+		path /api/v1/releases/latest /api/v1/pricing /api/v1/site-notice
 	}
-	# 账号服务与内容同步；其余路径由官网独立发布。
-	@legacyApi path /api /api/* /health
-	handle @legacyApi {
-		import folinel_api
+	handle @publicConfig {
+		header Cache-Control "no-store"
+		reverse_proxy 127.0.0.1:8787 {
+			rewrite {path}
+			header_up -Authorization
+			header_up -Cookie
+			header_down -Set-Cookie
+			header_down -Location
+		}
+	}
+	@privateApi path /api /api/* /health
+	handle @privateApi {
+		header Cache-Control "no-store"
+		respond 404
 	}
 	handle {
 		root * /srv/folinel/site
+		import lateron_static
+		# 测试域名不参与搜索收录；正式域名上线时单独审核移除。
+		header X-Robots-Tag "noindex, nofollow"
+		try_files {path}/index.html {path}
 		file_server
 	}
 }

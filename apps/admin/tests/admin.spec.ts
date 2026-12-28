@@ -34,6 +34,646 @@ async function logout(page: Page) {
   ).toBeVisible()
 }
 
+test("AI 提示词：固定任务、完整发布与冲突时重新读取", async ({ page }) => {
+  await login(page)
+  const tasks = [
+    "translation",
+    "summary",
+    "article_qa",
+    "article_summary",
+    "library_qa",
+    "library_summary",
+    "custom_question",
+  ]
+  let revision = 0
+  let templates = tasks.map((task) => ({
+    task,
+    template: null as string | null,
+  }))
+  let writes = 0
+  let failReload = false
+  await page.route("**/api/v1/admin/ai-prompts", (route) => {
+    if (route.request().method() === "GET") {
+      return failReload
+        ? route.fulfill({
+            status: 500,
+            json: {
+              error: { code: "INTERNAL_SERVER_ERROR", message: "内部错误" },
+            },
+          })
+        : route.fulfill({ json: { data: { revision, templates } } })
+    }
+    expect(route.request().method()).toBe("PUT")
+    const body = route.request().postDataJSON()
+    writes++
+    if (writes === 1) {
+      expect(body).toEqual({
+        revision: 0,
+        templates: tasks.map((task) => ({ task, template: `草稿 ${task}` })),
+      })
+      revision = 1
+      templates = tasks.map((task) => ({ task, template: `远程 ${task}` }))
+      failReload = true
+      return route.fulfill({
+        status: 409,
+        json: { error: { code: "AI_PROMPT_CONFLICT", message: "修订冲突" } },
+      })
+    }
+    expect(body).toEqual({
+      revision: 1,
+      templates: templates.map((row) =>
+        row.task === "translation"
+          ? { ...row, template: "新的翻译提示词" }
+          : row
+      ),
+    })
+    templates = body.templates
+    return route.fulfill({
+      json: { data: { revision: ++revision, templates } },
+    })
+  })
+  await page.getByRole("link", { name: "AI 任务提示词" }).click()
+  await expect(page.getByRole("textbox")).toHaveCount(7)
+  const translation = page.getByRole("textbox", {
+    name: "翻译 · translation",
+    exact: true,
+  })
+  const publish = page.getByRole("button", { name: "发布提示词" })
+  await expect(translation).toHaveValue("")
+  await translation.fill("只有一项")
+  await publish.click()
+  await expect(page.getByRole("alert")).toHaveText("七项模板均须填写非空内容。")
+  for (const task of tasks) {
+    await page.locator(`textarea[name="${task}"]`).fill(`草稿 ${task}`)
+  }
+  await publish.click()
+  await expect(page.getByRole("alert")).toContainText("修订冲突")
+  await expect(translation).toHaveValue("草稿 translation")
+  await expect(publish).toBeDisabled()
+  failReload = false
+  await page.getByRole("button", { name: "重新读取" }).click()
+  await expect(translation).toHaveValue("远程 translation")
+  await expect(page.getByText("当前修订 1")).toBeVisible()
+  await translation.fill("新的翻译提示词")
+  await publish.click()
+  await expect(page.getByRole("status")).toHaveText("已发布修订 2。")
+  await expect(publish).toBeDisabled()
+})
+
+test("AI 钱包：查询余额、幂等重试发放、发行与停用点数码", async ({ page }) => {
+  await login(page)
+  const userId = "wallet-test-user"
+  const createdAt = "2026-12-23T00:00:00.000Z"
+  const entry = {
+    id: crypto.randomUUID(),
+    entryType: "purchase_grant",
+    category: "grant",
+    giftDelta: 0,
+    purchasedDelta: 1500,
+    createdAt,
+  }
+  let requestId: string | undefined
+  await page.route(`**/api/v1/admin/ai-wallets/${userId}`, (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          wallet: {
+            eligible: true,
+            unitScale: 500,
+            giftUnits: 125,
+            purchasedUnits: requestId ? 2500 : 1000,
+            reservedGiftUnits: 1,
+            reservedPurchasedUnits: 50,
+            period: null,
+          },
+          ledger: requestId ? [entry] : [],
+        },
+      },
+    })
+  )
+  await page.route(`**/api/v1/admin/ai-wallets/${userId}/grants`, (route) => {
+    const body = route.request().postDataJSON()
+    expect(route.request().method()).toBe("POST")
+    if (!requestId) {
+      expect(body).toEqual({
+        points: 3,
+        requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      })
+      requestId = body.requestId
+      return route.abort()
+    }
+    expect(body).toEqual({ points: 3, requestId })
+    return route.fulfill({ json: { data: entry } })
+  })
+  const code = {
+    id: crypto.randomUUID(),
+    suffix: "abcd",
+    units: 2500,
+    createdAt,
+    expiresAt: null,
+    status: "active",
+  }
+  const secret = "AI-0000000000000000000000000000abcd"
+  let issued = false
+  await page.route("**/api/v1/admin/ai-purchase-codes", (route) => {
+    if (route.request().method() === "GET")
+      return route.fulfill({ json: { data: issued ? [code] : [] } })
+    expect(route.request().method()).toBe("POST")
+    expect(route.request().postDataJSON()).toEqual({ points: 5 })
+    issued = true
+    return route.fulfill({ json: { data: { ...code, code: secret } } })
+  })
+  await page.route(
+    `**/api/v1/admin/ai-purchase-codes/${code.id}/disable`,
+    (route) => {
+      expect(route.request().method()).toBe("PATCH")
+      code.status = "disabled"
+      return route.fulfill({ json: { data: code } })
+    }
+  )
+  await page.getByRole("link", { name: "AI 点数钱包" }).click()
+  await page.getByLabel("账号 ID").fill(userId)
+  await page.getByRole("button", { name: "查询钱包" }).click()
+  await expect(page.getByText("0.25 点", { exact: true })).toBeVisible()
+  await expect(page.getByText("2 点", { exact: true })).toBeVisible()
+  await page.getByLabel("购买点数").fill("3")
+  await page.getByRole("button", { name: "人工发放" }).click()
+  await page.getByRole("button", { name: "确认发放" }).click()
+  await expect(page.getByRole("dialog").getByRole("alert")).toContainText(
+    "尚未确认"
+  )
+  await page.getByRole("button", { name: "取消" }).click()
+  await page.getByRole("button", { name: "重试原发放请求" }).click()
+  await page.getByRole("button", { name: "确认发放" }).click()
+  await expect(page.getByText("5 点", { exact: true })).toBeVisible()
+  await expect(page.getByText(entry.id)).toBeVisible()
+
+  await page.getByRole("button", { name: "发行点数码" }).click()
+  await page.getByRole("dialog").getByLabel("购买点数").fill("5")
+  await page.getByRole("button", { name: "确认发行" }).click()
+  await expect(page.getByRole("dialog").getByText(secret)).toBeVisible()
+  await page.getByRole("button", { name: "已保存，关闭" }).click()
+  await expect(page.getByText(secret)).toHaveCount(0)
+  await page.getByRole("button", { name: "停用尾号 abcd 的点数码" }).click()
+  await page.getByRole("button", { name: "确认停用" }).click()
+  await expect(
+    page.getByRole("table", { name: "最近 100 个点数码" }).getByText("已停用")
+  ).toBeVisible()
+})
+
+test("AI 钱包冲正：明确确认、断线原请求重试、冲突不扣点", async ({ page }) => {
+  await login(page)
+  const userId = "reversal-test-user"
+  const grant = {
+    id: crypto.randomUUID(),
+    entryType: "purchase_grant",
+    category: "grant",
+    giftDelta: 0,
+    purchasedDelta: 2000,
+    createdAt: "2026-12-23T00:00:00.000Z",
+  }
+  const codeGrant = { ...grant, id: crypto.randomUUID() }
+  const reversal = {
+    ...grant,
+    id: crypto.randomUUID(),
+    entryType: "adjustment",
+    category: "adjustment",
+    purchasedDelta: -1000,
+    createdAt: "2026-12-23T00:01:00.000Z",
+  }
+  const requests: { grantId: string; points: number }[] = []
+  let committed = false
+  await page.route("**/api/v1/admin/ai-purchase-codes", (route) =>
+    route.fulfill({ json: { data: [] } })
+  )
+  await page.route(`**/api/v1/admin/ai-wallets/${userId}`, (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          wallet: {
+            eligible: false,
+            unitScale: 500,
+            giftUnits: 0,
+            purchasedUnits: committed ? 3000 : 4000,
+            reservedGiftUnits: 0,
+            reservedPurchasedUnits: 0,
+            period: null,
+          },
+          ledger: committed ? [reversal, grant, codeGrant] : [grant, codeGrant],
+        },
+      },
+    })
+  )
+  await page.route(
+    `**/api/v1/admin/ai-wallets/${userId}/reversals`,
+    (route) => {
+      expect(route.request().method()).toBe("POST")
+      const body = route.request().postDataJSON()
+      requests.push(body)
+      if (body.grantId === codeGrant.id || body.points !== 2) {
+        return route.fulfill({
+          status: 409,
+          json: {
+            error: {
+              code: "AI_WALLET_CONFLICT",
+              message: "入账操作冲突或可冲正余额不足。",
+            },
+          },
+        })
+      }
+      if (committed) return route.fulfill({ json: { data: reversal } })
+      committed = true
+      return route.abort()
+    }
+  )
+  await page.getByRole("link", { name: "AI 点数钱包" }).click()
+  await page.getByLabel("账号 ID").fill(userId)
+  await page.getByRole("button", { name: "查询钱包" }).click()
+  await expect(page.getByText("8 点", { exact: true })).toBeVisible()
+  await page.getByText("追加人工发放冲正", { exact: true }).click()
+  const grantId = page.getByLabel("原人工发放流水 ID")
+  const points = page.getByLabel("冲正点数")
+  const review = page.getByRole("button", { name: "核对冲正" })
+  const dialog = page.getByRole("dialog", { name: "确认追加购买点冲正" })
+  await grantId.fill(grant.id.toUpperCase())
+  await points.fill("5")
+  await review.click()
+  await expect(page.getByRole("alert")).toContainText("超过原发放")
+  await expect(dialog).toHaveCount(0)
+  await points.fill("2")
+  await review.click()
+  await expect(dialog).toContainText(userId)
+  await expect(dialog).toContainText(grant.id)
+  await expect(dialog).toContainText("扣回 2 点")
+  await expect(dialog).toContainText("不修改原记录，也不退款")
+  expect(requests).toEqual([])
+  await dialog.getByRole("button", { name: "取消" }).click()
+  expect(requests).toEqual([])
+  await review.click()
+  await dialog.getByRole("button", { name: "确认冲正" }).click()
+  await expect(dialog.getByRole("alert")).toContainText("尚未确认")
+  await dialog.getByRole("button", { name: "取消" }).click()
+  await expect(review).toBeDisabled()
+  await expect(
+    page.getByRole("button", { name: "人工发放", exact: true })
+  ).toBeDisabled()
+  await page.getByRole("button", { name: "重试原冲正请求" }).click()
+  await expect(dialog).toContainText("扣回 2 点")
+  await dialog.getByRole("button", { name: "重试冲正" }).click()
+  await expect(page.getByRole("status")).toContainText(
+    `已确认冲正 2 点。冲正流水 ID：${reversal.id}`
+  )
+  await expect(page.getByText("6 点", { exact: true })).toBeVisible()
+  const ledger = page.getByRole("table", { name: "最近 100 条点数流水" })
+  await expect(ledger.getByText(grant.id, { exact: true })).toBeVisible()
+  await expect(ledger.getByText(reversal.id, { exact: true })).toHaveCount(1)
+  expect(requests).toEqual(Array(2).fill({ grantId: grant.id, points: 2 }))
+
+  await grantId.fill(codeGrant.id)
+  await review.click()
+  await dialog.getByRole("button", { name: "确认冲正" }).click()
+  await expect(dialog.getByRole("alert")).toContainText(
+    "可确认未消费的余额不足"
+  )
+  await dialog.getByRole("button", { name: "取消" }).click()
+  await expect(page.getByText("6 点", { exact: true })).toBeVisible()
+  await expect(ledger.getByText(reversal.id, { exact: true })).toHaveCount(1)
+  expect(requests.at(-1)).toEqual({ grantId: codeGrant.id, points: 2 })
+})
+
+test("AI 用量：切换月份、核对站点账单、显示每千点成本", async ({ page }) => {
+  await login(page)
+  await page.getByRole("link", { name: "AI 用量与成本" }).click()
+  await expect(page.getByText("本月暂无站点调用")).toBeVisible()
+  let costFen: number | null = null
+  let revision = 0
+  let billWrites = 0
+  const providerId = crypto.randomUUID()
+  await page.route("**/ai-wallet-usage?month=2025-02", (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          month: "2025-02",
+          unitScale: 500,
+          categories: [
+            {
+              category: "generation",
+              requests: 2,
+              settled: 1,
+              released: 1,
+              reserved: 0,
+              chargedUnits: 250000,
+            },
+            {
+              category: "embedding_index",
+              requests: 1,
+              settled: 1,
+              released: 0,
+              reserved: 0,
+              chargedUnits: 250,
+            },
+            {
+              category: "embedding_query",
+              requests: 1,
+              settled: 0,
+              released: 0,
+              reserved: 1,
+              chargedUnits: 0,
+            },
+          ],
+        },
+      },
+    })
+  )
+  await page.route("**/ai-usage?month=2025-02", (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          month: "2025-02",
+          providers: [
+            {
+              month: "2025-02",
+              providerId,
+              name: "测试站",
+              calls: 3,
+              tests: 1,
+              failed: 1,
+              cancelled: 0,
+              inputCharacters: 1100,
+              outputCharacters: 130,
+              firstTextMs: 1200,
+              firstTextCount: 2,
+              latencyMs: 3600,
+              revision,
+              costFen,
+            },
+          ],
+        },
+      },
+    })
+  )
+  await page.route("**/ai-usage/cost", (route) => {
+    expect(route.request().method()).toBe("PUT")
+    const body = route.request().postDataJSON()
+    expect(body).toEqual({
+      month: "2025-02",
+      providerId,
+      costFen: [125, 125, 0, null][billWrites],
+      revision,
+    })
+    if (++billWrites === 1) {
+      costFen = 250
+      revision++
+      return route.fulfill({
+        status: 409,
+        json: {
+          error: {
+            code: "AI_CONFIG_CONFLICT",
+            message: "配置已更改，请重新加载。",
+          },
+        },
+      })
+    }
+    costFen = body.costFen
+    return route.fulfill({ json: { data: { ...body, revision: ++revision } } })
+  })
+  await page.getByLabel("统计月份").fill("2025-02")
+  await expect(page.getByText("待核账", { exact: true })).toBeVisible()
+  const categories = page.getByRole("table", { name: "钱包分类用量" })
+  await expect(
+    categories.getByRole("row", { name: /官方生成/ }).getByRole("cell")
+  ).toHaveText(["官方生成", "2", "1", "1", "0", "500"])
+  await expect(
+    categories.getByRole("row", { name: /向量索引/ }).getByRole("cell")
+  ).toHaveText(["向量索引", "1", "1", "0", "0", "0.5"])
+  await expect(
+    categories.getByRole("row", { name: /向量检索/ }).getByRole("cell")
+  ).toHaveText(["向量检索", "1", "0", "0", "1", "0"])
+  await page.getByRole("button", { name: "录入账单" }).click()
+  await page.getByLabel("账单金额（元）").fill("1.25")
+  await page.getByRole("button", { name: "保存账单" }).click()
+  const bill = page.getByRole("dialog")
+  await expect(bill.getByRole("alert")).toContainText("核对最新金额")
+  await expect(bill.getByRole("button", { name: "保存账单" })).toBeDisabled()
+  await bill.getByRole("button", { name: "关闭", exact: true }).last().click()
+  const modify = page.getByRole("button", { name: "修改账单" })
+  await modify.click()
+  const amount = bill.getByLabel("账单金额（元）")
+  const save = bill.getByRole("button", { name: "保存账单" })
+  await expect(amount).toHaveValue("2.50")
+  await amount.fill("1.25")
+  await save.click()
+  await expect(bill).toBeHidden()
+  await expect(page.getByText("¥2.50", { exact: true })).toBeVisible()
+  await modify.click()
+  await amount.fill("0")
+  await save.click()
+  await modify.click()
+  await expect(amount).toHaveValue("0.00")
+  await amount.clear()
+  await save.click()
+  await expect(page.getByText("待核账", { exact: true })).toBeVisible()
+  expect(billWrites).toBe(4)
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth
+    )
+  ).toBe(true)
+})
+
+test("AI 生成服务：统一模型、固定费率、排序、密钥及停用", async ({ page }) => {
+  await login(page)
+  await page.getByRole("link", { name: "AI 生成服务" }).click()
+  const save = async () => {
+    await page.getByRole("button", { name: "保存配置" }).click()
+    await page.getByRole("button", { name: "确认保存" }).click()
+    await expect(page.getByText("AI 生成配置已保存")).toBeVisible()
+  }
+  await page.getByLabel("开启官方 AI").check()
+  await page.getByLabel("统一模型").fill("example-1")
+  await expect(
+    page.getByText(/每 500 个非空白 Unicode 码点折合 1 点/)
+  ).toBeVisible()
+  await expect(page.getByLabel(/输入单价|输出单价/)).toHaveCount(0)
+  await page.getByLabel("单次输出上限").fill("1200")
+  for (const name of ["first", "second"]) {
+    await page.getByRole("button", { name: "添加站点" }).click()
+    await page.getByLabel("站点名称").last().fill(name)
+    await page
+      .getByLabel("接口地址")
+      .last()
+      .fill(`https://${name}.example.test/v1`)
+    await page.getByLabel("API Key").last().fill(crypto.randomUUID())
+  }
+  await page.getByLabel("上游模型标识").last().fill("other")
+  await page.getByRole("button", { name: "保存配置" }).click()
+  await expect(page.getByText(/站点模型必须与统一模型一致/)).toBeVisible()
+  await page.getByLabel("上游模型标识").last().fill("vendor/example-1")
+  await page.getByRole("button", { name: "上移站点 2" }).click()
+  await save()
+  await page.reload()
+  await expect(page.getByLabel("站点名称").first()).toHaveValue("second")
+  await expect(page.getByLabel("API Key").first()).toHaveValue("")
+  await expect(page.getByLabel("单次输出上限")).toHaveValue("1200")
+  await expect(
+    page.getByText(/每 500 个非空白 Unicode 码点折合 1 点/)
+  ).toBeVisible()
+  await page.route("**/ai-providers/*/test", (route) =>
+    route.fulfill({ json: { data: { firstTextMs: 40, latencyMs: 80 } } })
+  )
+  await page.getByRole("button", { name: "测试连接" }).first().click()
+  await expect(page.getByText(/首字 40 ms/)).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth
+    )
+  ).toBe(true)
+  await page.getByLabel("开启官方 AI").uncheck()
+  await save()
+})
+
+test("向量服务：新增、排序、保存、刷新不回显密钥，允许清空站点", async ({
+  page,
+}) => {
+  await login(page)
+  await page.getByRole("link", { name: "向量服务" }).click()
+  const save = async () => {
+    await page.getByRole("button", { name: "保存配置" }).click()
+    await page.getByRole("button", { name: "确认保存" }).click()
+    await expect(page.getByText("向量配置已保存")).toBeVisible()
+  }
+  await expect(
+    page.getByText(/每 500 个非空白 Unicode 码点折合 1 点/)
+  ).toBeVisible()
+  for (const name of ["primary", "backup"]) {
+    await page.getByRole("button", { name: "添加站点" }).click()
+    await page.getByLabel("站点名称").last().fill(name)
+    await page
+      .getByLabel("接口地址")
+      .last()
+      .fill(`https://${name}.example.test/v1`)
+    await page.getByLabel("API Key").last().fill(crypto.randomUUID())
+  }
+  await page.getByRole("button", { name: "上移站点 2" }).click()
+  await save()
+  await page.reload()
+  await expect(page.getByLabel("站点名称").first()).toHaveValue("backup")
+  await expect(page.getByLabel("API Key").first()).toHaveValue("")
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth
+    )
+  ).toBe(true)
+  await page.getByLabel("启用", { exact: true }).first().uncheck()
+  await save()
+  await page.getByRole("button", { name: "删除站点 2" }).click()
+  await page.getByRole("button", { name: "删除站点 1" }).click()
+  await save()
+  await expect(page.getByText("尚未配置站点。", { exact: false })).toBeVisible()
+})
+
+test("官网配置：发布下载、价格与跳转链接，刷新后保留，清空恢复默认", async ({
+  page,
+  request,
+}) => {
+  await login(page)
+  await page.getByRole("link", { name: "官网配置" }).click()
+  const publish = async () => {
+    await page.getByRole("button", { name: "发布到官网" }).click()
+    await page.getByRole("button", { name: "确认发布" }).click()
+    await expect(page.getByText("已发布到官网")).toBeVisible()
+  }
+  const version = page.getByLabel("版本号", { exact: true })
+  await page.getByLabel("更新日志链接").fill("javascript:alert(1)")
+  await page.getByRole("button", { name: "发布到官网" }).click()
+  await expect(page.getByLabel("更新日志链接")).toBeFocused()
+  await page.getByRole("button", { name: "撤销修改" }).click()
+  await expect(page.getByLabel("更新日志链接")).toHaveValue("")
+  await version.fill("1.2.3")
+  await page.getByLabel("更新日志链接").fill("/changelog")
+  await page
+    .getByLabel("macOS · Apple 芯片 下载链接")
+    .fill("https://cdn.example.test/arm.dmg")
+  await page.getByLabel("macOS · Apple 芯片 文件大小").fill("46 MB")
+  await page.getByRole("button", { name: "定价与支付" }).click()
+  await page.getByLabel("Pro 价格").fill("¥52")
+  await page.getByLabel("隐藏原价").check()
+  await page.getByLabel("早鸟标记").selectOption("false")
+  await page.getByLabel("中包 推荐").selectOption("false")
+  await page.getByLabel("中包 支付链接").fill("/pay/medium")
+  await page.getByRole("checkbox", { name: "发布公告", exact: true }).check()
+  await page.getByLabel("公告 ID", { exact: true }).fill("test-notice")
+  await page.getByLabel("公告内容", { exact: true }).fill("隔离测试公告")
+  await publish()
+  expect(await (await request.get("/api/v1/pricing")).json()).toEqual({
+    data: {
+      pro: { price: "¥52", originalPrice: null, earlyBirdActive: false },
+      packs: { medium: { featured: false, checkoutUrl: "/pay/medium" } },
+    },
+  })
+  expect(
+    await (await request.get("/api/v1/releases/latest")).json()
+  ).toMatchObject({
+    data: {
+      version: "1.2.3",
+      releaseNotesUrl: "/changelog",
+      artifacts: {
+        "macos-arm64": {
+          url: "https://cdn.example.test/arm.dmg",
+          size: "46 MB",
+        },
+      },
+    },
+  })
+  expect(await (await request.get("/api/v1/site-notice")).json()).toMatchObject(
+    {
+      data: {
+        id: "test-notice",
+        message: "隔离测试公告",
+        tone: "info",
+        dismissible: true,
+      },
+    }
+  )
+  await page.reload()
+  await expect(version).toHaveValue("1.2.3")
+  await expect(page.getByLabel("公告内容", { exact: true })).toHaveValue(
+    "隔离测试公告"
+  )
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth
+    )
+  ).toBe(true)
+  await page.getByLabel("macOS · Apple 芯片 下载链接").fill("")
+  await page.getByRole("button", { name: "定价与支付" }).click()
+  await expect(page.getByLabel("隐藏原价")).toBeChecked()
+  await page.getByLabel("Pro 价格").fill("")
+  await page.getByLabel("隐藏原价").uncheck()
+  await page.getByLabel("早鸟标记").selectOption("")
+  await page.getByLabel("中包 推荐").selectOption("")
+  await page.getByLabel("中包 支付链接").fill("")
+  await page.getByRole("checkbox", { name: "发布公告", exact: true }).uncheck()
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth
+    )
+  ).toBe(true)
+  await publish()
+  expect(await (await request.get("/api/v1/pricing")).json()).toEqual({
+    data: {},
+  })
+  const cleared = await (await request.get("/api/v1/releases/latest")).json()
+  expect(cleared.data.artifacts).toEqual({})
+  expect(await (await request.get("/api/v1/site-notice")).json()).toEqual({
+    data: null,
+  })
+})
+
 test("真实登录、分页、筛选、详情与多次重登无需设备凭据", async ({ page }) => {
   await login(page)
   await expect(
@@ -128,6 +768,10 @@ test("用户停用恢复、管理员任免及停用仍撤销基础会话", async
 
 test("普通管理员限制、窄屏深色与普通账号拒绝", async ({ page }) => {
   await login(page, "manager")
+  await expect(page.getByRole("link", { name: "AI 任务提示词" })).toHaveCount(0)
+  await expect(page.getByRole("link", { name: "AI 点数钱包" })).toHaveCount(0)
+  await expect(page.getByRole("link", { name: "AI 用量与成本" })).toHaveCount(0)
+  await expect(page.getByRole("link", { name: "官网配置" })).toHaveCount(0)
   await expect(
     page.getByRole("heading", { name: "用户管理", exact: true })
   ).toBeVisible()
@@ -135,7 +779,7 @@ test("普通管理员限制、窄屏深色与普通账号拒绝", async ({ page 
     page.getByRole("link", { name: "兑换码", exact: true })
   ).toHaveCount(0)
   const forbidden = await page.evaluate(async () => {
-    const response = await fetch("/api/admin/v1/redemption-codes", {
+    const response = await fetch("/api/v1/admin/redemption-codes", {
       headers: {
         authorization: `Bearer ${sessionStorage.getItem("folinel.admin.session.v1")}`,
       },
@@ -239,7 +883,7 @@ test("请求失败可重试，过期会话清除当前界面", async ({ page }) 
   await expect(
     page.getByRole("heading", { name: "用户管理", exact: true })
   ).toBeVisible()
-  await page.route("**/api/admin/v1/users?*", (route) =>
+  await page.route("**/api/v1/admin/users?*", (route) =>
     route.fulfill({
       status: 500,
       json: { error: { code: "INTERNAL_SERVER_ERROR", message: "内部错误" } },
@@ -250,7 +894,7 @@ test("请求失败可重试，过期会话清除当前界面", async ({ page }) 
     page.getByRole("button", { name: "重新加载", exact: true })
   ).toBeVisible()
   await expect(page.locator("tbody tr")).toHaveCount(0)
-  await page.unroute("**/api/admin/v1/users?*")
+  await page.unroute("**/api/v1/admin/users?*")
   await page.getByRole("button", { name: "重新加载", exact: true }).click()
   await expect(page.locator("tbody tr").first()).toBeVisible()
   // 使用真实退出撤销服务端会话，再触发业务请求核验 401。
@@ -387,4 +1031,441 @@ test("会员详情展示当前档位和Pro／Pro+各自期限，不展示设备�
   await expect(page.getByLabel("首次一次赠点")).toHaveCount(0)
   await page.getByRole("button", { name: "取消", exact: true }).click()
   await logout(page)
+})
+
+test("移动端抽屉导航、桌面/窄屏切换与全页面零横向溢出", async ({ page }) => {
+  // 登录页窄屏无横向溢出
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto("/")
+  await expect(
+    page.getByRole("heading", { name: "登录管理后台" })
+  ).toBeVisible()
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth
+    )
+  ).toBe(true)
+
+  // 桌面端登录并检查桌面壳层可见性
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await login(page)
+  await expect(page.locator(".sidebar")).toBeVisible()
+  await expect(page.locator(".mobile-menu-trigger")).toBeHidden()
+  await expect(page.locator(".mobile-signout")).toBeHidden()
+
+  // 模拟完整监控图表数据，验证 12 组 Recharts 图表在移动端不溢出
+  const nowSec = Math.floor(Date.now() / 1000)
+  const samplePoint = (offsetMin: number) => ({
+    ts: nowSec - offsetMin * 60,
+    cpuTotal: 28.4,
+    cpuUser: 18.2,
+    cpuSystem: 6.1,
+    cpuIowait: 3.4,
+    cpuSteal: 0.7,
+    load1: 0.62,
+    load5: 0.55,
+    load15: 0.48,
+    memUsedBytes: 1_800_000_000,
+    memCachedBytes: 720_000_000,
+    memUsedPercent: 45.2,
+    swapUsedBytes: 16_000_000,
+    diskReadBps: 120_000,
+    diskWriteBps: 450_000,
+    diskReadIops: 12.4,
+    diskWriteIops: 34.8,
+    netRxBps: 88_000,
+    netTxBps: 142_000,
+    tcpEstablished: 42,
+    tcpTimeWait: 11,
+    tcpCloseWait: 0,
+    tcpListen: 8,
+    apiRssBytes: 190_000_000,
+    apiCpuPercent: 4.5,
+    apiFdCount: 96,
+    crdtRssBytes: 110_000_000,
+    crdtCpuPercent: 2.1,
+    crdtFdCount: 64,
+    caddyRssBytes: 62_000_000,
+    caddyCpuPercent: 1.3,
+    caddyFdCount: 48,
+    sysFdAllocated: 1820,
+    sysFdMax: 65536,
+    sseActive: 18,
+    sseMaxGlobal: 3500,
+    sseRatio: 18 / 3500,
+    dbWriteCount: 240,
+    dbWriteSlowCount: 0,
+    dbWriteP95Ms: 4.2,
+    dbWriteMaxMs: 11.8,
+    libraryDbBytes: 42_000_000,
+    libraryWalBytes: 1_200_000,
+    accountDbBytes: 8_400_000,
+    accountWalBytes: 320_000,
+    http1mTotal: 125,
+    http1m429: 0,
+    http1m5xx: 0,
+    http1m502: 0,
+  })
+  await page.route("**/ops/metrics*", (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          available: true,
+          range: "1h",
+          updatedAt: new Date().toISOString(),
+          host: {
+            hostname: "folinel-prod-01",
+            kernel: "6.8.0-generic",
+            cpuCores: 4,
+            memTotalBytes: 4_000_000_000,
+            diskTotalBytes: 80_000_000_000,
+            diskPath: "/",
+            uptimeSeconds: 864000,
+          },
+          latest: {
+            level: "ok",
+            alerts: [],
+            point: samplePoint(0),
+            storage: {
+              diskUsedPercent: 36.5,
+              diskUsedBytes: 29_200_000_000,
+              diskFreeBytes: 50_800_000_000,
+              inodeUsedPercent: 8.2,
+            },
+            caddyWindow5m: { total: 640, status429: 0, status5xx: 0 },
+            services: {
+              "lateron.service": {
+                activeState: "active",
+                mainPid: 1201,
+                cpuPercent: 4.5,
+                rssBytes: 190_000_000,
+                threads: 12,
+                fdCount: 96,
+              },
+            },
+          },
+          points: [samplePoint(10), samplePoint(5), samplePoint(0)],
+        },
+      },
+    })
+  )
+
+  // 切换至 390px 手机端验证抽屉开关与自动收起
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(page.locator(".sidebar")).toBeHidden()
+  await expect(page.locator(".mobile-menu-trigger")).toBeVisible()
+  await expect(page.locator(".mobile-signout")).toBeVisible()
+
+  await page.getByRole("button", { name: "打开导航菜单", exact: true }).click()
+  const drawer = page.getByRole("dialog")
+  await expect(drawer).toBeVisible()
+  await drawer.getByRole("link", { name: "资源监控", exact: true }).click()
+  await expect(drawer).toBeHidden()
+  await expect(page.getByRole("heading", { name: "资源监控" })).toBeVisible()
+
+  // 抽屉打开时恢复桌面视口应自动收起
+  await page.getByRole("button", { name: "打开导航菜单", exact: true }).click()
+  await expect(drawer).toBeVisible()
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await expect(drawer).toBeHidden()
+
+  // 逐页校验 390px 移动端与 768px 平板端无横向文档溢出
+  const routes: Array<[string, string]> = [
+    ["#users", "用户管理"],
+    ["#codes", "兑换码"],
+    ["#domains", "邮箱域名"],
+    ["#audit", "操作审计"],
+    ["#ai", "AI 生成服务"],
+    ["#ai-prompts", "AI 任务提示词"],
+    ["#ai-usage", "AI 用量与成本"],
+    ["#ai-wallet", "AI 点数钱包"],
+    ["#vectors", "向量服务"],
+    ["#site", "官网配置"],
+    ["#metrics", "资源监控"],
+    ["#alerts", "运维告警通知"],
+    ["#backups", "异地热备份"],
+  ]
+
+  for (const viewport of [
+    { width: 390, height: 844 },
+    { width: 768, height: 1024 },
+  ]) {
+    await page.setViewportSize(viewport)
+    for (const [hash, heading] of routes) {
+      await page.evaluate((target) => {
+        location.hash = target
+      }, hash)
+      await expect(
+        page.getByRole("heading", { name: heading, level: 1, exact: true })
+      ).toBeVisible()
+      const overflow = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      }))
+      expect(
+        overflow.scrollWidth,
+        `${hash} at ${viewport.width}px overflowed (${overflow.scrollWidth} > ${overflow.innerWidth})`
+      ).toBeLessThanOrEqual(overflow.innerWidth)
+    }
+  }
+
+  await logout(page)
+})
+
+const articleStats = {
+  saves: 157,
+  today: 8,
+  collectors: 37,
+  missing: 2,
+  objects: 32,
+  storedBytes: 1048576,
+}
+const articleItem = {
+  id: "article-1",
+  title: null,
+  url: null,
+  author: null,
+  summary: null,
+  kind: "web",
+  scope: "private",
+  status: "ok",
+  firstSaved: 1767000000,
+  lastSaved: 1767001000,
+  updatedAt: 1767001200,
+  collectors: 8,
+  saves: 9,
+  bytes: 2048,
+  read: 4,
+  starred: 0,
+  archived: 1,
+  highlights: 2,
+  notes: 0,
+  ownerId: null,
+  previewKey: null,
+}
+const unifiedArticles = { view: "articles", page: 1 }
+
+test("文章管理：统一私人库、脱敏下钻与精确筛选、秒级时间和分页", async ({
+  page,
+}) => {
+  await login(page)
+  const requests: unknown[] = []
+  let previews = 0
+  await page.route("**/api/v1/admin/articles/preview", (route) => {
+    previews++
+    return route.fulfill({
+      status: 403,
+      json: { error: { code: "FORBIDDEN", message: "不可预览私人正文" } },
+    })
+  })
+  await page.route("**/api/v1/admin/articles/query", (route) => {
+    expect(route.request().method()).toBe("POST")
+    const body = route.request().postDataJSON()
+    requests.push(body)
+    const item =
+      body.view === "records"
+        ? {
+            ...articleItem,
+            ownerId: "reader-42",
+            previewKey: null,
+            read: null,
+            starred: null,
+            archived: null,
+            highlights: null,
+            notes: null,
+          }
+        : articleItem
+    return route.fulfill({
+      json: { data: { stats: articleStats, total: 21, items: [item] } },
+    })
+  })
+  await page.getByRole("link", { name: "文章管理" }).click()
+  await expect(page.getByText("标题已脱敏")).toBeVisible()
+  expect(requests.at(-1)).toEqual(unifiedArticles)
+  await expect(page.getByLabel("文章来源")).toHaveCount(0)
+  await expect(page.getByLabel("文章统计")).toContainText("1 MiB")
+  await page.getByRole("button", { name: "详情" }).click()
+  const dialog = page.getByRole("dialog")
+  await expect(dialog).toContainText("标题已脱敏")
+  await expect(dialog).toContainText("阅读互动")
+  await expect(dialog).not.toContainText("收藏用户 ID")
+  expect(previews).toBe(0)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(
+    dialog.getByRole("button", { name: "预览公开正文" })
+  ).toHaveCount(0)
+  await expect(dialog.locator("pre, img, a")).toHaveCount(0)
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true
+  )
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click()
+  await page.getByRole("button", { name: "详情" }).click()
+  await expect(
+    dialog.getByRole("button", { name: "预览公开正文" })
+  ).toHaveCount(0)
+  await expect(dialog.locator("pre")).toHaveCount(0)
+  await dialog.getByRole("button", { name: "查看收藏记录" }).click()
+  await expect(page.getByText("文章 ID：article-1")).toBeVisible()
+  await page.getByRole("button", { name: "详情" }).click()
+  const drilled = {
+    ...unifiedArticles,
+    view: "records",
+    articleId: "article-1",
+  }
+  expect(requests.at(-1)).toEqual(drilled)
+  await expect(dialog).toContainText("reader-42")
+  await expect(dialog).not.toContainText(/阅读互动|预览公开正文/)
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click()
+  expect(previews).toBe(0)
+  await page.getByLabel("搜索文章").fill(" article ")
+  await page.getByLabel("收藏用户").fill("reader@example.test")
+  await page.getByLabel("排序依据").selectOption("bytes")
+  await page.getByLabel("排序方向").selectOption("asc")
+  await page.getByText("更多筛选").click()
+  await page.getByLabel("类型", { exact: true }).fill("web")
+  await page.getByLabel("存储范围").selectOption("private")
+  await page.getByLabel("正文状态").selectOption("ok")
+  const value = "2026-01-02T12:34:56"
+  const seconds = await page.evaluate((date) => Date.parse(date) / 1000, value)
+  await page.getByLabel(/收藏时间起/).fill(value)
+  await page.getByLabel(/收藏时间止/).fill("2026-01-02T12:34:55")
+  await page.getByRole("button", { name: "查询" }).click()
+  await expect(page.getByRole("alert")).toContainText(
+    "起始时间不能晚于结束时间"
+  )
+  await page.getByLabel(/收藏时间止/).fill(value)
+  await page.getByRole("button", { name: "查询" }).click()
+  const filtered = {
+    ...drilled,
+    q: "article",
+    account: "reader@example.test",
+    sort: "bytes",
+    direction: "asc",
+    kind: "web",
+    scope: "private",
+    status: "ok",
+    from: seconds,
+    to: seconds,
+  }
+  await expect.poll(() => requests.at(-1)).toEqual(filtered)
+  await page.getByRole("button", { name: "下一页" }).click()
+  await expect(page.getByText(/第 2 页/)).toBeVisible()
+  expect(requests.at(-1)).toEqual({ ...filtered, page: 2 })
+  await expect(page.getByLabel("文章统计")).toContainText("157")
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth
+    )
+  ).toBe(true)
+  await page.getByRole("button", { name: "重置" }).click()
+  await expect
+    .poll(() => requests.at(-1))
+    .toEqual({ ...unifiedArticles, view: "records" })
+  await expect(page.getByLabel("收藏用户")).toHaveValue("")
+  await page.getByRole("button", { name: "聚合文章" }).click()
+  await expect.poll(() => requests.at(-1)).toEqual(unifiedArticles)
+  await page.getByRole("button", { name: "收藏记录", exact: true }).click()
+  await expect
+    .poll(() => requests.at(-1))
+    .toEqual({ ...unifiedArticles, view: "records" })
+  await expect(page).toHaveURL(/\/#articles$/)
+})
+
+test("文章管理：普通管理员仅看总览，统一查询失败后重试空状态", async ({
+  page,
+}) => {
+  await login(page, "manager")
+  let attempts = 0
+  let failed = false
+  const stats = { ...articleStats, objects: null, storedBytes: null }
+  await page.route("**/api/v1/admin/articles/query", (route) => {
+    expect(route.request().method()).toBe("POST")
+    expect(route.request().postDataJSON()).toEqual(unifiedArticles)
+    attempts++
+    if (failed)
+      return route.fulfill({
+        status: 503,
+        json: {
+          error: {
+            code: "ARTICLE_UNAVAILABLE",
+            message: "文章数据暂不可用，请稍后重试。",
+          },
+        },
+      })
+    return route.fulfill({
+      json: {
+        data: {
+          stats: { ...stats, today: attempts > 2 ? 0 : 8 },
+          total: 0,
+          items: [],
+        },
+      },
+    })
+  })
+  await page.getByRole("link", { name: "文章管理" }).click()
+  await expect(page.getByText("暂无符合条件的记录")).toBeVisible()
+  await expect(page.getByLabel("文章统计")).toContainText("157")
+  await expect(page.getByLabel("文章来源")).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "收藏记录" })).toHaveCount(0)
+  await expect(page.getByLabel("收藏用户")).toHaveCount(0)
+  await expect(page.getByText(/存储用量|存储对象|正文大小/)).toHaveCount(0)
+  await expect(page.getByRole("button", { name: "详情" })).toHaveCount(0)
+  const loadedAttempts = attempts
+  failed = true
+  await page.getByRole("button", { name: "刷新列表" }).click()
+  await expect(page.getByRole("alert")).toContainText(
+    "暂时无法连接服务，请稍后重试。"
+  )
+  expect(attempts).toBe(loadedAttempts + 1)
+  await expect(page.getByLabel("文章统计")).not.toContainText("157")
+  failed = false
+  await page.getByRole("button", { name: "重新加载" }).click()
+  await expect(page.getByText("暂无符合条件的记录")).toBeVisible()
+  await expect(page.getByRole("alert")).toHaveCount(0)
+  await expect(page.getByLabel("文章统计")).toContainText("今日新增0")
+  // 开发期挂载可重建首轮请求；两次手动操作各只新增一次请求。
+  expect(attempts).toBe(loadedAttempts + 2)
+})
+
+test("文章管理：超管查询失败不显示旧脱敏列表，重试后保留空页总览", async ({
+  page,
+}) => {
+  await login(page)
+  let state: "items" | "failure" | "empty" = "items"
+  await page.route("**/api/v1/admin/articles/query", (route) => {
+    expect(route.request().postDataJSON()).toEqual(unifiedArticles)
+    if (state === "failure")
+      return route.fulfill({
+        status: 503,
+        json: {
+          error: {
+            code: "ARTICLE_UNAVAILABLE",
+            message: "文章数据暂不可用，请稍后重试。",
+          },
+        },
+      })
+    return route.fulfill({
+      json: {
+        data: {
+          stats: articleStats,
+          total: state === "empty" ? 0 : 1,
+          items: state === "empty" ? [] : [articleItem],
+        },
+      },
+    })
+  })
+  await page.getByRole("link", { name: "文章管理" }).click()
+  await expect(page.getByText("标题已脱敏")).toBeVisible()
+  state = "failure"
+  await page.getByRole("button", { name: "刷新列表" }).click()
+  await expect(page.getByRole("alert")).toContainText(
+    "暂时无法连接服务，请稍后重试。"
+  )
+  await expect(page.getByText("标题已脱敏")).toHaveCount(0)
+  await expect(page.getByLabel("文章统计")).not.toContainText("1 MiB")
+  state = "empty"
+  await page.getByRole("button", { name: "重新加载" }).click()
+  await expect(page.getByText("暂无符合条件的记录")).toBeVisible()
+  await expect(page.getByRole("alert")).toHaveCount(0)
+  await expect(page.getByLabel("文章统计")).toContainText("1 MiB")
 })

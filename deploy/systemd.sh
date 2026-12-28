@@ -8,8 +8,6 @@ repo=$(cd "$(dirname "$0")/.." && pwd -P)
 config=/etc/folinel/api.env
 data=/var/lib/folinel
 database=$data/folinel.sqlite
-content=/var/lib/folinel-crdt
-library=$content/library.sqlite
 base=/opt/folinel
 units=/etc/systemd/system
 source "$repo/deploy/release-guards.sh"
@@ -27,60 +25,52 @@ if [[ $mode == config ]]; then
   exit 0
 fi
 [[ -f $config && ! -L $config ]] || fail '请先执行 config。'
-[[ ! -L $data && ! -L $content ]] || fail '数据目录不能是符号链接。'
+[[ ! -L $data ]] || fail '数据目录不能是符号链接。'
 if [[ $mode == reset ]]; then
-  [[ ${FOLINEL_ALLOW_DATA_RESET:-} == 1 ]] || fail 'reset 会删除全部账号和阅读数据；显式设置 FOLINEL_ALLOW_DATA_RESET=1 才可执行。'
+  precheck_database reset || fail 'reset 会删除全部账号和统一阅读数据；显式设置 FOLINEL_ALLOW_DATA_RESET=1 才可执行。'
 fi
 install -d -m 0755 "$base" "$base/releases"
 exec 9>"$base/deploy.lock"
 flock -n 9 || fail '另一次部署正在运行。'
-release=${FOLINEL_RELEASE_DIR:-$base/releases/$(date -u +%Y%m%d%H%M%S)-crdt-$$}
+release=${FOLINEL_RELEASE_DIR:-$base/releases/$(date -u +%Y%m%d%H%M%S)-bun-$$}
 if [[ -z ${FOLINEL_RELEASE_DIR:-} ]]; then bash "$repo/deploy/build-release.sh" "$release"; fi
-[[ -f $release/.folinel-managed-release && -x $release/bun && -x $release/apps/crdt_sync/bundle/bin/crdt_sync && -s $release/apps/admin/dist/index.html ]] || fail '发布产物不完整，未停服。'
-[[ -f $release/apps/api/src/index.ts && -s $release/deploy/folinel.service && -s $release/deploy/folinel-crdt.service ]] || fail '缺少 API 或服务配置，未停服。'
-run_api() { runuser -u folinel -- env -i HOME="$data" PATH=/usr/bin:/bin NODE_ENV=production "$release/bun" --env-file="$config" "$@"; }
-run_crdt() { runuser -u folinel -- env -i HOME="$content" PATH=/usr/bin:/bin CRDT_DATABASE_PATH="$library" "$release/apps/crdt_sync/bundle/bin/crdt_sync" "$@"; }
-cd "$release/apps/api"
+check_release "$release" || fail '发布产物不完整或不是统一 Bun sync v1 版本，未停服。'
+run_api_at() {
+  local directory=$1
+  shift
+  (cd "$directory/apps/api" && runuser -u folinel -- env -i HOME="$data" PATH=/usr/bin:/bin NODE_ENV=production "$directory/bun" --env-file="$config" "$@")
+}
+run_api() { run_api_at "$release" "$@"; }
 run_api -e 'if(process.env.SQLITE_DATABASE_PATH!=="/var/lib/folinel/folinel.sqlite")process.exit(1)' || fail '数据库路径必须是 /var/lib/folinel/folinel.sqlite。'
 run_api -e 'if((process.env.BETTER_AUTH_SECRET?.length??0)<32)process.exit(1)' || fail '认证密钥无效。'
-if [[ $mode == new ]]; then check_files new "$database" "$library" || fail '账号库、内容库或旁文件已存在，拒绝覆盖。'; fi
+state=$(precheck_database "$mode") || fail '统一数据库或旁文件预检失败，未停服；new 不覆盖已有库，existing 不创建缺失库。'
 rollback=no
 stopping=no
+legacy_present=no
 previous=$(readlink -e "$base/current" || true)
 saved=$(mktemp -d)
 trap finish_deploy EXIT
 trap 'exit 1' INT TERM HUP
-if [[ $mode == existing ]]; then
-  state=$(check_existing) || fail '账号库或内容库预检失败，未停服。'
-  [[ $state == pending || $state == current ]] || fail '无法确认数据库版本，未停服。'
-  if [[ $state == current && -L $base/current && -f $previous/.folinel-managed-release ]] &&
-      systemctl is-active --quiet folinel.service && systemctl is-active --quiet folinel-crdt.service; then
-    cp "$units/folinel.service" "$units/folinel-crdt.service" "$saved/"
-    rollback=yes
-  fi
-fi
+if [[ $mode == existing ]]; then save_rollback_candidate || true; fi
 stopping=yes
-for unit in folinel-crdt.service folinel-turso.service folinel.service; do
-  if systemctl cat "$unit" >/dev/null 2>&1; then systemctl stop "$unit"; fi
-done
+stop_services || fail '无法安全停止现有服务；未改动数据库。'
 if [[ $mode == reset ]]; then
-  # 精确、显式清空 Folinel 的数据，不创建备份，不涉及配置、官网和其它项目。
+  # 仅在显式授权后清空统一库；旧 /var/lib/folinel-crdt 数据永远不自动删除或迁入。
   python3 "$repo/deploy/reset-data.py"
 fi
-install -d -m 0700 -o folinel -g folinel "$data" "$content"
-if [[ $mode == existing ]]; then
-  [[ $(check_existing) == "$state" ]] || fail '停服后数据库状态发生变化。'
-  if [[ $state == pending ]]; then run_api scripts/upgrade-sqlite.ts; fi
-else
-  check_files new "$database" "$library" || fail '存在残留数据库文件，拒绝初始化。'
-  run_api scripts/init-sqlite.ts
-  run_crdt init
-fi
+install -d -m 0700 -o folinel -g folinel "$data"
+prepare_database "$mode" "$state" || fail '停服后数据库状态变化、初始化或显式升级失败。'
 ln -sfnT "$release" "$base/current"
-install -m 0644 "$release/deploy/folinel.service" "$release/deploy/folinel-crdt.service" "$units/"
-systemctl disable folinel-turso.service 2>/dev/null || true
+install -m 0644 "$release/deploy/lateron.service" "$units/"
+# 若已安装运维监控/备份/清理 unit，随主发布同步刷新，防止与当前 release 版本漂移。
+for ops_unit in lateron-maintenance.service lateron-maintenance.timer lateron-monitor.service lateron-monitor.timer lateron-backup.service lateron-backup.timer lateron-backup-trigger.path; do
+  if [[ -f $units/$ops_unit && -f $release/deploy/$ops_unit ]]; then
+    install -m 0644 "$release/deploy/$ops_unit" "$units/"
+  fi
+done
 systemctl daemon-reload
-systemctl enable --now folinel.service folinel-crdt.service
-wait_healthy || fail '双服务健康检查失败。'
+systemctl enable --now lateron.service
+wait_healthy || fail '统一 API 健康检查失败。'
+retire_legacy_service || fail '统一 API 已健康，但旧同步 unit 退役失败。'
 stopping=no
-echo 'Folinel API 与 CRDT 已启动；请发布同版本 Caddy 配置和 Flutter 客户端。'
+echo 'Folinel Bun API / HTTP 同步 / SSE 已启动；旧独立同步 unit 已退役，旧数据保留。请同步发布 Caddy 配置。'

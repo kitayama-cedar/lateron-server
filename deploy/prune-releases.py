@@ -33,7 +33,7 @@ def candidates(root, keep=3, min_age_days=7, now=None):
         marker = path / MARKER
         if path.is_symlink() or not path.is_dir() or marker.is_symlink():
             continue
-        if marker.is_file() and marker.read_text().strip() == 'folinel-release-v1':
+        if marker.is_file() and marker.read_text().strip() in ('folinel-release-v1', 'folinel-release-v2-bun-sync-v1'):
             managed.append(path)
     managed.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
     protected.update(managed[:keep])

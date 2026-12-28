@@ -71,6 +71,9 @@ void main() {
   Future<void> startServer({
     int maxDocuments = 64,
     int maxBytes = 96 * 1024 * 1024,
+    int maxGlobalSse = 512,
+    SqliteSynchronous sqliteSynchronous = defaultSqliteSynchronous,
+    int sqliteBusyTimeoutMs = defaultSqliteBusyTimeoutMs,
     Authorize? authorize,
   }) async {
     server = await CrdtServer.open(
@@ -81,6 +84,9 @@ void main() {
           authorize ?? (token) async => token == bearer ? libraryId : null,
       maxCachedDocuments: maxDocuments,
       maxCachedBytes: maxBytes,
+      maxGlobalSse: maxGlobalSse,
+      sqliteSynchronous: sqliteSynchronous,
+      sqliteBusyTimeoutMs: sqliteBusyTimeoutMs,
     );
     baseUri = Uri.parse('http://127.0.0.1:${server.port}');
   }
@@ -125,7 +131,7 @@ void main() {
     expect(server.metrics['cacheMisses'], 4);
   });
 
-  test('health, auth, and protocol version checks', () async {
+  test('健康检查与鉴权正常，首版同步协议接受 v1 并拒绝其他或缺失版本', () async {
     final health = await http.get(baseUri.resolve('/health'));
     expect(health.statusCode, HttpStatus.ok);
 
@@ -139,16 +145,34 @@ void main() {
     );
     expect(unauth.statusCode, HttpStatus.unauthorized);
 
-    final badVersion = await http.post(
+    expect(syncProtocolVersion, '1');
+    final accepted = await http.post(
       baseUri.resolve('/api/v1/account/library/crdt/pull'),
       headers: {
         HttpHeaders.authorizationHeader: bearer,
         HttpHeaders.contentTypeHeader: 'application/json',
-        syncProtocolHeader: '999',
+        syncProtocolHeader: '1',
       },
       body: jsonEncode(encodePullRequest(versionVector: VersionVector({}))),
     );
-    expect(badVersion.statusCode, HttpStatus.upgradeRequired);
+    expect(accepted.statusCode, HttpStatus.ok);
+    expect(accepted.headers[syncProtocolHeader], '1');
+
+    for (final version in ['2', '999', null]) {
+      final badVersion = await http.post(
+        baseUri.resolve('/api/v1/account/library/crdt/pull'),
+        headers: {
+          HttpHeaders.authorizationHeader: bearer,
+          HttpHeaders.contentTypeHeader: 'application/json',
+          syncProtocolHeader: ?version,
+        },
+        body: jsonEncode(encodePullRequest(versionVector: VersionVector({}))),
+      );
+      expect(badVersion.statusCode, HttpStatus.upgradeRequired);
+      expect(jsonDecode(badVersion.body), {
+        'error': 'UNSUPPORTED_SYNC_VERSION',
+      });
+    }
   });
 
   test('正文缺失拒绝提交，上传后重试同一批文章和问答，重启后仍可读取', () async {
@@ -224,6 +248,152 @@ void main() {
     final handler = libraryHandler(replica);
     replica.import(snapshot: payload.snapshot, changes: payload.changes);
     expect(handler.value[rowKey('ai_messages', ['reply'])]['body_key'][2], key);
+  });
+
+  test('扩展与原生副本双向同步笔记、想法和删除，重试不覆盖新编辑', () async {
+    Future<Map<String, dynamic>> post(String path, Map payload) async {
+      final result = await http.post(
+        baseUri.resolve('/api/v1/account/library/crdt/$path'),
+        headers: {
+          HttpHeaders.authorizationHeader: bearer,
+          syncProtocolHeader: syncProtocolVersion,
+        },
+        body: utf8.encode(jsonEncode(payload)),
+      );
+      expect(result.statusCode, 200, reason: path);
+      return jsonDecode(utf8.decode(result.bodyBytes));
+    }
+
+    Future<Map> write(String type, int time, Map values) => post('extension', {
+      'operation': {'type': type, 'time': time, 'entry': 'entry', ...values},
+    });
+    const url = 'https://example.org/article';
+    const text = '标注';
+    final key = articleBodyKey(text, shared: false);
+    await post('body/put', {'key': key, 'markdown': text});
+    final save = {
+      'key': key,
+      'url': url,
+      'title': '示例',
+      'kind': 'article',
+      'summary': text,
+      'author': '',
+      'revision': '1',
+      'resultJson': jsonEncode({'schemaVersion': 1, 'canonicalUrl': url}),
+    };
+    await write('save', 100, save);
+    final anchors = [
+      {'block': 0, 'text': text, 'start': 0, 'end': 2},
+    ];
+    final mark = {
+      'quote': text,
+      'anchors': anchors,
+      'color': 'green',
+      'writer': 'browser',
+    };
+    await write('add', 101, mark);
+    await write('thought', 102, {...mark, 'text': '想法'});
+    await write('note', 103, {'text': '原笔记'});
+    final replica = CRDTDocument(documentId: libraryId);
+    addTearDown(replica.dispose);
+    final handler = libraryHandler(replica);
+    Future<void> pull() async {
+      final page = decodePullResponse(
+        await post(
+          'pull',
+          encodePullRequest(versionVector: replica.getVersionVector()),
+        ),
+      );
+      replica.import(snapshot: page.snapshot, changes: page.changes);
+    }
+
+    await pull();
+    final note = rowKey('article_notes', ['entry']);
+    expect(visibleRow(handler.value, note)?['body'], '原笔记');
+    final id = selectionKey('entry', text, anchors);
+    expect(
+      visibleRow(handler.value, rowKey('annotations', [id]))?['color'],
+      'green',
+    );
+    final before = replica.getVersionVector();
+    handler.dispatchAll([
+      rowEvent(
+        'article_notes',
+        ['entry'],
+        {'body': '手机笔记', 'edited_micros': 200},
+        200,
+      ),
+      rowEvent(
+        'thought_texts',
+        [id, 'phone'],
+        {
+          'annotation_id': id,
+          'writer': 'phone',
+          'edited_micros': 200,
+          'body': '手机想法',
+        },
+        200,
+        create: true,
+      ),
+    ]);
+    await post(
+      'push',
+      encodePushRequest(changes: replica.exportChangesNewerThan(before)),
+    );
+    await server.close();
+    await startServer();
+    expect((await write('note', 103, {'text': '原笔记'}))['changed'], false);
+    final response = await post('extension', {});
+    final article = response['articles'].single;
+    expect(article['note']['body'], '手机笔记');
+    expect(article['marks'].single['note'], '手机想法');
+    expect(
+      await post('extension', {'version': response['version']}),
+      isNot(contains('articles')),
+    );
+    await write('unhighlight', 201, mark);
+    await write('flag', 202, {'field': 'is_read', 'value': true});
+    await write('position', 203, {
+      'block': 0,
+      'text': text,
+      'fraction': 0.3,
+      'progress': 0.4,
+    });
+    final web = await post('extension', {'reader': true});
+    expect(web['folders'], isEmpty);
+    final item = web['articles'].single;
+    expect(item['marks'].single['has_highlight'], 0);
+    expect(item['marks'].single['note'], '手机想法');
+    expect(item['entry']['is_read'], 1);
+    expect(item['position']['progress'], 0.4);
+    final other = {
+      ...mark,
+      'anchors': [
+        {...anchors.first, 'block': 1},
+      ],
+    };
+    await write('writeThought', 204, {...other, 'text': '独立想法'});
+    await pull();
+    final otherId = selectionKey('entry', text, other['anchors'] as List);
+    final annotation = rowKey('annotations', [otherId]);
+    expect(visibleRow(handler.value, annotation)?['has_highlight'], 0);
+    await write('highlight', 205, {...other, 'style': 'wavy'});
+    await write('writeThought', 206, {...other, 'text': ''});
+    await pull();
+    expect(visibleRow(handler.value, annotation)?['style'], 'wavy');
+    expect(visibleRow(handler.value, annotation)?['has_highlight'], 1);
+    await write('delete', 300, {});
+    await pull();
+    expect(visibleRows(handler.value), isEmpty);
+    expect((await post('extension', {}))['articles'], isEmpty);
+    expect((await write('save', 100, save))['changed'], false);
+    await write('save', 400, save);
+    await write('note', 401, {'text': '重新收藏'});
+    expect((await write('delete', 300, {}))['changed'], false);
+    expect(
+      (await post('extension', {}))['articles'].single['note']['body'],
+      '重新收藏',
+    );
   });
 
   test('push, SSE notification, and pull sync between two documents', () async {
@@ -959,18 +1129,30 @@ void main() {
       expect(visibleRows(libraryHandler(observer).value), hasLength(4));
     });
 
-    test('提交被读锁阻止时回滚，释放锁后可重试', () async {
+    test('WAL 模式下只读事务不阻塞提交，写锁冲突回滚且释放后可重试', () async {
+      await server.close();
+      await startServer(sqliteBusyTimeoutMs: 50);
       final phone = device();
       addFolders(phone, 1, 1);
       await push(phone.exportChanges());
       addFolders(phone, 2, 2);
       final body = encodePushRequest(changes: phone.exportChanges());
       final db = openTestDatabase();
+      // WAL 模式下并发只读事务不应阻塞写入
       db.database.execute('BEGIN');
       try {
         db.database.select('SELECT count(*) FROM changes');
+        expect(decodePushResponse(await post('push', body)).changed, isTrue);
+      } finally {
+        db.database.execute('ROLLBACK');
+      }
+      // 并发写锁（BEGIN IMMEDIATE）冲突时回滚，释放锁后重试成功
+      addFolders(phone, 3, 3);
+      final third = encodePushRequest(changes: phone.exportChanges());
+      db.database.execute('BEGIN IMMEDIATE');
+      try {
         expect(
-          (await request('push', body)).statusCode,
+          (await request('push', third)).statusCode,
           HttpStatus.serviceUnavailable,
         );
       } finally {
@@ -978,9 +1160,9 @@ void main() {
       }
       final observer = device();
       await pull(observer);
-      expect(visibleRows(libraryHandler(observer).value), hasLength(1));
-      expect(decodePushResponse(await post('push', body)).changed, isTrue);
-      expect(db.changeStorageForDocument(libraryId).count, 2);
+      expect(visibleRows(libraryHandler(observer).value), hasLength(2));
+      expect(decodePushResponse(await post('push', third)).changed, isTrue);
+      expect(db.changeStorageForDocument(libraryId).count, 3);
     });
 
     test('已有一条记录的设备补齐 501 条，追平后只拉增量', () async {
@@ -1115,5 +1297,433 @@ void main() {
     } finally {
       await Future.wait(sessions.map((session) => session.close()));
     }
+  });
+
+  test('可配置全局 SSE 上限生效并记录 sseMaxGlobal 与 sseRejected 指标', () async {
+    await server.close();
+    expect(
+      () => startServer(maxGlobalSse: 0),
+      throwsRangeError,
+    );
+    await startServer(
+      maxGlobalSse: 2,
+      authorize: (token) async => token.substring(7),
+    );
+    expect(server.metrics['sseMaxGlobal'], 2);
+    expect(server.metrics['sseRejected'], 0);
+
+    final s1 = await _SseSession.open(baseUri, 'Bearer user-1');
+    final s2 = await _SseSession.open(baseUri, 'Bearer user-2');
+    final s3 = await _SseSession.open(baseUri, 'Bearer user-3');
+    try {
+      expect(s1.statusCode, HttpStatus.ok);
+      expect(s2.statusCode, HttpStatus.ok);
+      expect(s3.statusCode, HttpStatus.tooManyRequests);
+      expect(server.metrics['sseActive'], 2);
+      expect(server.metrics['sseRejected'], 1);
+
+      await s1.close();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      final s4 = await _SseSession.open(baseUri, 'Bearer user-4');
+      try {
+        expect(s4.statusCode, HttpStatus.ok);
+        expect(server.metrics['sseActive'], 2);
+      } finally {
+        await s4.close();
+      }
+    } finally {
+      await s1.close();
+      await s2.close();
+      await s3.close();
+    }
+  });
+
+  test('扩展端点支持新建与编辑文件夹/标签，并按 x-folinel-sync-client 跳过自通知', () async {
+    const senderClient = '11111111-2222-4333-8444-555555555555';
+    const otherClient = '66666666-7777-4888-9999-aaaaaaaaaaaa';
+    var senderEvents = 0;
+    var otherEvents = 0;
+    final senderSse = await _SseSession.open(
+      baseUri,
+      bearer,
+      clientId: senderClient,
+      onUpdate: () => senderEvents++,
+    );
+    final otherSse = await _SseSession.open(
+      baseUri,
+      bearer,
+      clientId: otherClient,
+      onUpdate: () => otherEvents++,
+    );
+    addTearDown(senderSse.close);
+    addTearDown(otherSse.close);
+
+    Future<http.Response> postRaw(
+      String path,
+      Map<String, Object?> body, {
+      String? clientId = senderClient,
+    }) => http.post(
+      baseUri.resolve('/api/v1/account/library/crdt/$path'),
+      headers: {
+        HttpHeaders.authorizationHeader: bearer,
+        HttpHeaders.contentTypeHeader: 'application/json',
+        syncProtocolHeader: syncProtocolVersion,
+        syncClientHeader: ?clientId,
+      },
+      body: jsonEncode(body),
+    );
+
+    Future<Map<String, dynamic>> postOk(
+      String path,
+      Map<String, Object?> body, {
+      String? clientId = senderClient,
+    }) async {
+      final response = await postRaw(path, body, clientId: clientId);
+      expect(response.statusCode, HttpStatus.ok, reason: path);
+      return jsonDecode(utf8.decode(response.bodyBytes))
+          as Map<String, dynamic>;
+    }
+
+    const url = 'https://example.org/collections';
+    const body = '收藏测试正文';
+    final key = articleBodyKey(body, shared: false);
+    await postOk('body/put', {'key': key, 'markdown': body});
+    await postOk('extension', {
+      'operation': {
+        'type': 'save',
+        'entry': 'entry-1',
+        'time': 1000000,
+        'url': url,
+        'title': '集合测试',
+        'author': '',
+        'summary': body,
+        'cover': null,
+        'kind': 'article',
+        'revision': 'r1',
+        'key': key,
+        'resultJson': jsonEncode({'schemaVersion': 1, 'canonicalUrl': url}),
+        'refresh': false,
+      },
+    });
+
+    expect(
+      (await postOk('extension', {
+        'operation': {
+          'type': 'folderCreate',
+          'id': 'folder-root',
+          'name': '  阅读清单  ',
+          'time': 2000000,
+        },
+      }))['changed'],
+      true,
+    );
+    expect(
+      (await postOk('extension', {
+        'operation': {
+          'type': 'folderCreate',
+          'id': 'folder-child',
+          'parentId': 'folder-root',
+          'name': '前端',
+          'time': 3000000,
+        },
+      }))['changed'],
+      true,
+    );
+    // 幂等重放不会再次写入
+    expect(
+      (await postOk('extension', {
+        'operation': {
+          'type': 'folderCreate',
+          'id': 'folder-root',
+          'name': '阅读清单',
+          'time': 2000000,
+        },
+      }))['changed'],
+      false,
+    );
+    expect(
+      (await postOk('extension', {
+        'operation': {
+          'type': 'tagCreate',
+          'id': 'tag-1',
+          'name': '精选',
+          'time': 4000000,
+        },
+      }))['changed'],
+      true,
+    );
+    expect(
+      (await postOk('extension', {
+        'operation': {
+          'type': 'folder',
+          'entry': 'entry-1',
+          'folder': 'folder-child',
+          'time': 5000000,
+        },
+      }))['changed'],
+      true,
+    );
+    expect(
+      (await postOk('extension', {
+        'operation': {
+          'type': 'tag',
+          'entry': 'entry-1',
+          'tag': 'tag-1',
+          'enabled': true,
+          'time': 6000000,
+        },
+      }))['changed'],
+      true,
+    );
+
+    final snapshot = await postOk('extension', {'reader': true});
+    expect(
+      snapshot['folders'],
+      unorderedEquals([
+        {
+          'id': 'folder-root',
+          'parent_id': null,
+          'name': '阅读清单',
+          'created_at': 2,
+        },
+        {
+          'id': 'folder-child',
+          'parent_id': 'folder-root',
+          'name': '前端',
+          'created_at': 3,
+        },
+      ]),
+    );
+    expect(snapshot['tags'], [
+      {'id': 'tag-1', 'name': '精选', 'created_at': 4},
+    ]);
+    expect(snapshot['entry_folders'], [
+      {'entry_id': 'entry-1', 'folder_id': 'folder-child'},
+    ]);
+    expect(snapshot['entry_tags'], [
+      {'entry_id': 'entry-1', 'tag_id': 'tag-1'},
+    ]);
+
+    // 较旧的清空操作不覆盖更新的归属
+    expect(
+      (await postOk('extension', {
+        'operation': {
+          'type': 'folder',
+          'entry': 'entry-1',
+          'folder': null,
+          'time': 4500000,
+        },
+      }))['changed'],
+      false,
+    );
+    // 移出文件夹并取消标签，随后再次重新绑定
+    expect(
+      (await postOk('extension', {
+        'operation': {
+          'type': 'folder',
+          'entry': 'entry-1',
+          'folder': null,
+          'time': 7000000,
+        },
+      }))['changed'],
+      true,
+    );
+    expect(
+      (await postOk('extension', {
+        'operation': {
+          'type': 'tag',
+          'entry': 'entry-1',
+          'tag': 'tag-1',
+          'enabled': false,
+          'time': 7100000,
+        },
+      }))['changed'],
+      true,
+    );
+    var cleared = await postOk('extension', {'reader': true});
+    expect(cleared['entry_folders'], isEmpty);
+    expect(cleared['entry_tags'], isEmpty);
+
+    expect(
+      (await postOk('extension', {
+        'operation': {
+          'type': 'folder',
+          'entry': 'entry-1',
+          'folder': 'folder-root',
+          'time': 8000000,
+        },
+      }))['changed'],
+      true,
+    );
+    expect(
+      (await postOk('extension', {
+        'operation': {
+          'type': 'tag',
+          'entry': 'entry-1',
+          'tag': 'tag-1',
+          'enabled': true,
+          'time': 8100000,
+        },
+      }))['changed'],
+      true,
+    );
+    var restored = await postOk('extension', {'reader': true});
+    expect(restored['entry_folders'], [
+      {'entry_id': 'entry-1', 'folder_id': 'folder-root'},
+    ]);
+    expect(restored['entry_tags'], [
+      {'entry_id': 'entry-1', 'tag_id': 'tag-1'},
+    ]);
+
+    // 非法输入返回 400
+    expect(
+      (await postRaw('extension', {
+        'operation': {
+          'type': 'folderCreate',
+          'id': 'bad-folder',
+          'name': '   ',
+          'time': 9000000,
+        },
+      })).statusCode,
+      HttpStatus.badRequest,
+    );
+    expect(
+      (await postRaw('extension', {
+        'operation': {
+          'type': 'tag',
+          'entry': 'entry-1',
+          'tag': 'tag-1',
+          'enabled': 'yes',
+          'time': 9000001,
+        },
+      })).statusCode,
+      HttpStatus.badRequest,
+    );
+
+    // 删除文章时，关联归属不再出现在 reader 投影中
+    await postOk('extension', {
+      'operation': {'type': 'delete', 'entry': 'entry-1', 'time': 9500000},
+    });
+    final afterDelete = await postOk('extension', {'reader': true});
+    expect(afterDelete['entry_folders'], isEmpty);
+    expect(afterDelete['entry_tags'], isEmpty);
+
+    // 确认 SSE 通知仅发给其他客户端，发送方自身被跳过
+    for (var i = 0; i < 50 && otherEvents == 0; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(otherEvents, greaterThan(0));
+    expect(senderEvents, 0);
+  });
+
+  test('DB 写入延迟指标覆盖 body/put 与 push，并在 takeMetricsSnapshot 后重置窗口', () async {
+    expect(server.metrics['dbWriteCount'], 0);
+    expect(server.metrics['dbWriteWindowCount'], 0);
+    expect(server.metrics['dbWriteWindowMaxUs'], 0);
+    expect(server.metrics['dbWriteWindowP95Us'], 0);
+
+    const markdown = '写入耗时监控测试正文';
+    final key = articleBodyKey(markdown, shared: false);
+    final putRes = await http.post(
+      baseUri.resolve('/api/v1/account/library/crdt/body/put'),
+      headers: {
+        HttpHeaders.authorizationHeader: bearer,
+        HttpHeaders.contentTypeHeader: 'application/json',
+        syncProtocolHeader: syncProtocolVersion,
+      },
+      body: jsonEncode({'key': key, 'markdown': markdown}),
+    );
+    expect(putRes.statusCode, HttpStatus.ok);
+    expect(server.metrics['dbWriteCount'], 1);
+    expect(server.metrics['dbWriteWindowCount'], 1);
+
+    final doc = CRDTDocument(documentId: libraryId);
+    addTearDown(doc.dispose);
+    libraryHandler(doc).dispatch(
+      rowEvent('folders', ['f-metric'], {'name': 'Metrics'}, 1, create: true),
+    );
+    final pushRes = await http.post(
+      baseUri.resolve('/api/v1/account/library/crdt/push'),
+      headers: {
+        HttpHeaders.authorizationHeader: bearer,
+        HttpHeaders.contentTypeHeader: 'application/json',
+        syncProtocolHeader: syncProtocolVersion,
+      },
+      body: jsonEncode(encodePushRequest(changes: doc.exportChanges())),
+    );
+    expect(pushRes.statusCode, HttpStatus.ok);
+
+    final snapshot = server.takeMetricsSnapshot();
+    expect(snapshot['dbWriteCount'], 2);
+    expect(snapshot['dbWriteWindowCount'], 2);
+    expect(snapshot['dbWriteElapsedUs'], greaterThanOrEqualTo(0));
+    expect(snapshot['dbWriteWindowMaxUs'], greaterThanOrEqualTo(snapshot['dbWriteWindowP95Us']!));
+    expect(snapshot.values, everyElement(isA<int>()));
+
+    // 快照后窗口清零，累计计数保留
+    expect(server.metrics['dbWriteCount'], 2);
+    expect(server.metrics['dbWriteWindowCount'], 0);
+    expect(server.metrics['dbWriteWindowMaxUs'], 0);
+    expect(server.metrics['dbWriteWindowP95Us'], 0);
+  });
+
+  test('HTTP 正文接口透明压缩落盘、兼容读取并统计压缩与去重指标', () async {
+    final longMarkdown = List.generate(
+      40,
+      (i) => '## 章节 $i\n\n这是一篇通过 HTTP body/put 上传并自动无损压缩存储的测试文章内容。\n',
+    ).join();
+    final key = articleBodyKey(longMarkdown, shared: false);
+    final headers = {
+      HttpHeaders.authorizationHeader: bearer,
+      HttpHeaders.contentTypeHeader: 'application/json',
+      syncProtocolHeader: syncProtocolVersion,
+    };
+
+    final put1 = await http.post(
+      baseUri.resolve('/api/v1/account/library/crdt/body/put'),
+      headers: headers,
+      body: jsonEncode({'key': key, 'markdown': longMarkdown}),
+    );
+    expect(put1.statusCode, HttpStatus.ok);
+
+    // 重复上传同一正文命中去重
+    final put2 = await http.post(
+      baseUri.resolve('/api/v1/account/library/crdt/body/put'),
+      headers: headers,
+      body: jsonEncode({'key': key, 'markdown': longMarkdown}),
+    );
+    expect(put2.statusCode, HttpStatus.ok);
+
+    // 发布引用后再通过 HTTP 读取
+    final doc = CRDTDocument(documentId: libraryId);
+    addTearDown(doc.dispose);
+    libraryHandler(doc).dispatch(
+      rowEvent('content_bodies', ['a-compress'], {'body_key': key}, 1, create: true),
+    );
+    final pushRes = await http.post(
+      baseUri.resolve('/api/v1/account/library/crdt/push'),
+      headers: headers,
+      body: jsonEncode(encodePushRequest(changes: doc.exportChanges())),
+    );
+    expect(pushRes.statusCode, HttpStatus.ok);
+
+    final getRes = await http.post(
+      baseUri.resolve('/api/v1/account/library/crdt/body/get'),
+      headers: headers,
+      body: jsonEncode({'key': key}),
+    );
+    expect(getRes.statusCode, HttpStatus.ok);
+    final body = jsonDecode(getRes.body) as Map<String, Object?>;
+    expect(body['key'], key);
+    expect(body['markdown'], longMarkdown);
+
+    expect(server.metrics['bodyPutCount'], 2);
+    expect(server.metrics['bodyPutDedupHits'], 1);
+    expect(server.metrics['bodyPutRawBytes'], utf8.encode(longMarkdown).length);
+    expect(
+      server.metrics['bodyPutStoredBytes'],
+      lessThan(server.metrics['bodyPutRawBytes']!),
+    );
+    expect(server.metrics['bodyReadCount'], 1);
   });
 }

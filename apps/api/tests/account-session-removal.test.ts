@@ -71,6 +71,29 @@ afterEach(async () => {
 });
 
 describe('删除设备及会话管理，保留基础认证', () => {
+  it('扩展在不携带站点 Cookie 时可使用邮箱登录和退出', async () => {
+    const origin = 'chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const post = (path: string, body: object, bearer?: string) =>
+      app.handle(
+        new Request(`http://localhost/api/auth/${path}`, {
+          method: 'POST',
+          headers: {
+            origin,
+            'content-type': 'application/json',
+            'sec-fetch-site': 'cross-site',
+            'sec-fetch-mode': 'cors',
+            ...(bearer && { authorization: `Bearer ${bearer}` }),
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+    const response = await post('sign-in/email', { email, password });
+    expect(response.status).toBe(200);
+    const bearer = response.headers.get('set-auth-token');
+    if (!bearer) throw new Error('未收到登录回执');
+    expect((await post('sign-out', {}, bearer)).status).toBe(200);
+  });
+
   it('普通基础会话无需设备关联即可查询和选库', async () => {
     const current = await request('/api/auth/get-session');
     expect(current.status).toBe(200);
@@ -78,11 +101,11 @@ describe('删除设备及会话管理，保留基础认证', () => {
       user: { id: userId },
       session: { userId },
     });
-    expect((await request('/api/v1/account/library/crdt-access')).status).toBe(
+    expect((await request('/api/v1/account/library/sync/access')).status).toBe(
       200,
     );
     expect(
-      (await request('/api/v1/account/library/crdt-access', 'GET', '')).status,
+      (await request('/api/v1/account/library/sync/access', 'GET', '')).status,
     ).toBe(401);
   });
 
@@ -91,6 +114,19 @@ describe('删除设备及会话管理，保留基础认证', () => {
     expect((await request(path)).status).toBe(404);
     expect((await request(path, 'POST')).status).toBe(404);
     expect((await request(`${path}/stream`)).status).toBe(404);
+    for (const suffix of [
+      'crdt-access',
+      'crdt/push',
+      'crdt/pull',
+      'crdt/events',
+      'crdt/extension',
+      'crdt/body/put',
+      'crdt/body/get',
+    ]) {
+      const legacy = `/api/v1/account/library/${suffix}`;
+      expect((await request(legacy)).status).toBe(404);
+      expect((await request(legacy, 'POST')).status).toBe(404);
+    }
   });
 
   it('连续登录超过两次不受设备限额、不替换旧会话，退出只撤销当前会话', async () => {
@@ -111,12 +147,12 @@ describe('删除设备及会话管理，保留基础认证', () => {
       (await request('/api/auth/sign-out', 'POST', tokens[0], {})).status,
     ).toBe(200);
     expect(
-      (await request('/api/v1/account/library/crdt-access', 'GET', tokens[0]))
+      (await request('/api/v1/account/library/sync/access', 'GET', tokens[0]))
         .status,
     ).toBe(401);
     for (const bearer of tokens.slice(1))
       expect(
-        (await request('/api/v1/account/library/crdt-access', 'GET', bearer))
+        (await request('/api/v1/account/library/sync/access', 'GET', bearer))
           .status,
       ).toBe(200);
   });
@@ -125,7 +161,7 @@ describe('删除设备及会话管理，保留基础认证', () => {
     for (const path of [
       '/api/v1/account/devices',
       '/api/v1/account/sessions',
-      `/api/admin/v1/users/${userId}/sessions`,
+      `/api/v1/admin/users/${userId}/sessions`,
     ]) {
       for (const method of ['GET', 'DELETE'])
         expect((await request(path, method)).status).toBe(404);

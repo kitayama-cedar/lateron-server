@@ -18,7 +18,84 @@ interface DocumentOperation {
 }
 
 describe('在线 OpenAPI 文档开关', () => {
-  it('CRDT 本人鉴权公开 Bearer、本人库身份和拒绝契约', async () => {
+  it('生成站点管理要求 Bearer，密钥字段仅在写入时出现', async () => {
+    const response = await createApp(undefined, { docsEnabled: true }).handle(
+      new Request('http://localhost/docs/json'),
+    );
+    const { paths } = (await response.json()) as {
+      paths: Record<string, Record<string, DocumentOperation>>;
+    };
+    const path = '/api/v1/admin/ai-providers';
+    const security = [{ bearerAuth: [] }];
+    expect(paths['/api/v1/admin/ai-usage']).toMatchObject({
+      get: { security },
+    });
+    expect(paths['/api/v1/admin/ai-usage/cost']).toMatchObject({
+      put: { security, responses: { 409: expect.any(Object) } },
+    });
+    expect(paths[path]).toMatchObject({ get: { security }, put: { security } });
+    expect(paths[`${path}/{id}/test`]).toMatchObject({
+      post: {
+        security,
+        responses: { 429: expect.any(Object), 503: expect.any(Object) },
+      },
+    });
+    expect(paths[path]?.put?.requestBody).toHaveProperty(
+      [
+        'content',
+        'application/json',
+        'schema',
+        'properties',
+        'providers',
+        'items',
+        'properties',
+        'apiKey',
+        'writeOnly',
+      ],
+      true,
+    );
+    for (const method of ['get', 'put']) {
+      const schema =
+        paths[path]?.[method]?.responses[200]?.content['application/json']
+          .schema;
+      const fields =
+        schema?.properties?.data?.properties?.providers?.items?.properties;
+      expect(fields).toHaveProperty('apiKeyConfigured');
+      expect(fields).not.toHaveProperty('apiKey');
+      expect(fields).not.toHaveProperty('encryptedApiKey');
+    }
+  });
+  it('官网公开三个匿名 GET，管理读写声明 Bearer 和修订冲突', async () => {
+    const response = await createApp(undefined, { docsEnabled: true }).handle(
+      new Request('http://localhost/docs/json'),
+    );
+    const { paths } = (await response.json()) as {
+      paths: Record<string, Record<string, DocumentOperation>>;
+    };
+    for (const [url, field] of [
+      ['/api/v1/pricing', 'packs'],
+      ['/api/v1/releases/latest', 'artifacts'],
+    ] as const) {
+      const path = paths[url];
+      expect(Object.keys(path ?? {})).toEqual(['get']);
+      expect(path?.get?.security).toEqual([]);
+      expect(
+        path?.get?.responses[200]?.content['application/json'].schema.properties
+          ?.data?.properties,
+      ).toHaveProperty(field);
+    }
+    expect(Object.keys(paths['/api/v1/site-notice'] ?? {})).toEqual(['get']);
+    expect(paths['/api/v1/site-notice']?.get?.security).toEqual([]);
+    expect(paths['/api/v1/admin/site-settings']).toMatchObject({
+      get: { security: [{ bearerAuth: [] }] },
+      put: {
+        security: [{ bearerAuth: [] }],
+        requestBody: expect.any(Object),
+        responses: { 409: expect.any(Object), 422: expect.any(Object) },
+      },
+    });
+  });
+  it('通用内容库公开 Bearer 与本人身份，旧 Dart 路由不再公开', async () => {
     const response = await createApp(undefined, { docsEnabled: true }).handle(
       new Request('http://localhost/docs/json'),
     );
@@ -32,8 +109,32 @@ describe('在线 OpenAPI 文档开关', () => {
       Object.keys(spec.paths).filter((path) =>
         path.startsWith('/api/v1/account/library'),
       ),
-    ).toEqual(['/api/v1/account/library/crdt-access']);
-    expect(spec.paths['/api/v1/account/library/crdt-access']).toMatchObject({
+    ).toEqual(
+      expect.arrayContaining(
+        [
+          'sync/access',
+          'sync/body/get',
+          'sync/body/put',
+          'sync/exchange',
+          'sync/events',
+        ].map((path) => `/api/v1/account/library/${path}`),
+      ),
+    );
+    expect(spec.paths['/api/v1/account/library/sync/events']).toMatchObject({
+      get: {
+        security: [{ bearerAuth: [] }],
+        responses: {
+          200: { content: { 'text/event-stream': expect.any(Object) } },
+        },
+      },
+    });
+    expect(spec.paths['/api/v1/account/library/crdt-access']).toBeUndefined();
+    expect(
+      Object.keys(spec.paths).some((path) =>
+        path.startsWith('/api/v1/account/library/crdt/'),
+      ),
+    ).toBe(false);
+    expect(spec.paths['/api/v1/account/library/sync/access']).toMatchObject({
       get: {
         security: [{ bearerAuth: [] }],
         responses: {
@@ -83,7 +184,18 @@ describe('在线 OpenAPI 文档开关', () => {
     const spec = (await response.json()) as {
       paths: Record<string, Record<string, unknown>>;
     };
-    const path = spec.paths['/api/v1/account/ai-points'];
+    const path = spec.paths['/api/v1/account/ai/wallet'];
+    expect(spec.paths['/api/v1/account/ai/tasks']).toMatchObject({
+      post: {
+        security: [{ bearerAuth: [] }],
+        responses: {
+          200: { content: { 'text/event-stream': expect.any(Object) } },
+          402: expect.any(Object),
+          409: expect.any(Object),
+          429: expect.any(Object),
+        },
+      },
+    });
     expect(Object.keys(path ?? {})).toEqual(['get']);
     expect(path?.get).toMatchObject({
       security: [{ bearerAuth: [] }],
@@ -94,9 +206,12 @@ describe('在线 OpenAPI 文档开关', () => {
         503: expect.any(Object),
       },
     });
-    expect(
-      Object.keys(spec.paths).filter((name) => name.includes('/ai-points')),
-    ).toEqual(['/api/v1/account/ai-points']);
+    for (const old of [
+      '/api/v1/account/ai-points',
+      '/api/v1/account/ai/chat',
+      '/api/v1/account/vectors',
+    ])
+      expect(spec.paths[old]).toBeUndefined();
   });
 
   it('公开契约不包含服务器备份接口', async () => {
@@ -278,9 +393,9 @@ describe('在线 OpenAPI 文档开关', () => {
         path.startsWith('/api/auth/admin/'),
       ),
     ).toBe(false);
-    expect(document.paths['/api/admin/v1/me']).toMatchObject({
+    expect(document.paths['/api/v1/admin/me']).toMatchObject({
       get: {
-        summary: 'GET /api/admin/v1/me',
+        summary: 'GET /api/v1/admin/me',
         security: [{ bearerAuth: [] }],
         responses: {
           '200': expect.any(Object),
@@ -289,12 +404,12 @@ describe('在线 OpenAPI 文档开关', () => {
         },
       },
     });
-    const usersResource = document.paths['/api/admin/v1/users'];
+    const usersResource = document.paths['/api/v1/admin/users'];
     expect(Object.keys(usersResource as object)).toEqual(['get']);
     expect(usersResource).toMatchObject({
       get: {
         operationId: 'listAdminUsers',
-        summary: 'GET /api/admin/v1/users',
+        summary: 'GET /api/v1/admin/users',
         description: expect.stringContaining('超级管理员'),
         security: [{ bearerAuth: [] }],
         parameters: [
@@ -416,13 +531,13 @@ describe('在线 OpenAPI 文档开关', () => {
       'requestBody',
     );
     expect(
-      Object.keys(document.paths['/api/admin/v1/users/{userId}'] as object),
+      Object.keys(document.paths['/api/v1/admin/users/{userId}'] as object),
     ).toEqual(['get']);
-    const domainPath = document.paths['/api/admin/v1/blocked-email-domains'];
+    const domainPath = document.paths['/api/v1/admin/blocked-email-domains'];
     expect(domainPath).toMatchObject({
       get: {
         operationId: 'listBlockedEmailDomains',
-        summary: 'GET /api/admin/v1/blocked-email-domains',
+        summary: 'GET /api/v1/admin/blocked-email-domains',
         description: expect.stringContaining('超级管理员'),
         security: [{ bearerAuth: [] }],
         responses: {
@@ -454,7 +569,7 @@ describe('在线 OpenAPI 文档开关', () => {
     expect(domainPath).toMatchObject({
       post: {
         operationId: 'createBlockedEmailDomain',
-        summary: 'POST /api/admin/v1/blocked-email-domains',
+        summary: 'POST /api/v1/admin/blocked-email-domains',
         security: [{ bearerAuth: [] }],
         requestBody: {
           content: {
@@ -478,12 +593,12 @@ describe('在线 OpenAPI 文档开关', () => {
       },
     });
     const domainResource =
-      document.paths['/api/admin/v1/blocked-email-domains/{domain}'];
+      document.paths['/api/v1/admin/blocked-email-domains/{domain}'];
     expect(Object.keys(domainResource as object)).toEqual(['delete']);
     expect(domainResource).toMatchObject({
       delete: {
         operationId: 'deleteBlockedEmailDomain',
-        summary: 'DELETE /api/admin/v1/blocked-email-domains/:domain',
+        summary: 'DELETE /api/v1/admin/blocked-email-domains/:domain',
         security: [{ bearerAuth: [] }],
         parameters: [
           {
@@ -520,12 +635,12 @@ describe('在线 OpenAPI 文档开关', () => {
     expect((domainResource as { delete: object }).delete).not.toHaveProperty(
       'requestBody',
     );
-    const roleResource = document.paths['/api/admin/v1/users/{userId}/role'];
+    const roleResource = document.paths['/api/v1/admin/users/{userId}/role'];
     expect(Object.keys(roleResource as object)).toEqual(['patch']);
     expect(roleResource).toMatchObject({
       patch: {
         operationId: 'changeAdminRole',
-        summary: 'PATCH /api/admin/v1/users/:userId/role',
+        summary: 'PATCH /api/v1/admin/users/:userId/role',
         description: expect.stringContaining('撤销'),
         security: [{ bearerAuth: [] }],
         parameters: [
@@ -912,7 +1027,7 @@ describe('在线 OpenAPI 文档开关', () => {
         }
       >;
     };
-    const operation = document.paths['/api/admin/v1/users']?.get;
+    const operation = document.paths['/api/v1/admin/users']?.get;
     expect(operation?.parameters.map(({ name }) => name)).toEqual([
       'limit',
       'offset',
@@ -929,12 +1044,12 @@ describe('在线 OpenAPI 文档开关', () => {
         .description,
     ).toContain('精确');
     expect(operation?.description).toContain('精确');
-    expect(Object.keys(document.paths['/api/admin/v1/users'] ?? {})).toEqual([
+    expect(Object.keys(document.paths['/api/v1/admin/users'] ?? {})).toEqual([
       'get',
     ]);
     expect(document.paths).not.toHaveProperty('/api/auth/admin/list-users');
     expect(
-      Object.keys(document.paths['/api/admin/v1/users/{userId}'] ?? {}),
+      Object.keys(document.paths['/api/v1/admin/users/{userId}'] ?? {}),
     ).toEqual(['get']);
   });
 
@@ -945,7 +1060,7 @@ describe('在线 OpenAPI 文档开关', () => {
     const document = (await response.json()) as {
       paths: Record<string, Record<string, DocumentOperation>>;
     };
-    const detail = document.paths['/api/admin/v1/users/{userId}'];
+    const detail = document.paths['/api/v1/admin/users/{userId}'];
     expect(Object.keys(detail ?? {})).toEqual(['get']);
     const fields =
       detail?.get?.responses['200']?.content['application/json'].schema
@@ -963,7 +1078,7 @@ describe('在线 OpenAPI 文档开关', () => {
       'role',
       'updatedAt',
     ]);
-    const status = document.paths['/api/admin/v1/users/{userId}/status'];
+    const status = document.paths['/api/v1/admin/users/{userId}/status'];
     expect(Object.keys(status ?? {})).toEqual(['patch']);
     expect(status).toMatchObject({
       patch: {
@@ -1234,21 +1349,21 @@ describe('会员与兑换码 OpenAPI 契约', () => {
       '200',
     ],
     [
-      '/api/admin/v1/users/{userId}/memberships',
+      '/api/v1/admin/users/{userId}/memberships',
       'get',
       'getAdminUserMemberships',
       '200',
     ],
-    ['/api/admin/v1/redemption-codes', 'post', 'createRedemptionCodes', '201'],
-    ['/api/admin/v1/redemption-codes', 'get', 'listRedemptionCodes', '200'],
+    ['/api/v1/admin/redemption-codes', 'post', 'createRedemptionCodes', '201'],
+    ['/api/v1/admin/redemption-codes', 'get', 'listRedemptionCodes', '200'],
     [
-      '/api/admin/v1/redemption-codes/{codeId}',
+      '/api/v1/admin/redemption-codes/{codeId}',
       'get',
       'getRedemptionCode',
       '200',
     ],
     [
-      '/api/admin/v1/redemption-codes/{codeId}/status',
+      '/api/v1/admin/redemption-codes/{codeId}/status',
       'patch',
       'disableRedemptionCode',
       '200',
@@ -1270,7 +1385,7 @@ describe('会员与兑换码 OpenAPI 契约', () => {
     const spec = await document();
     for (const path of [
       '/api/v1/account/memberships',
-      '/api/admin/v1/users/{userId}/memberships',
+      '/api/v1/admin/users/{userId}/memberships',
     ]) {
       const fields =
         spec.paths[path]?.get?.responses['200']?.content['application/json']
@@ -1292,7 +1407,7 @@ describe('会员与兑换码 OpenAPI 契约', () => {
       });
     }
     const detail =
-      spec.paths['/api/admin/v1/users/{userId}']?.get?.responses['200']
+      spec.paths['/api/v1/admin/users/{userId}']?.get?.responses['200']
         ?.content['application/json'].schema.properties?.data?.properties;
     expect(Object.keys(detail ?? {}).length).toBe(11);
     expect(detail).not.toHaveProperty('memberships');
@@ -1300,12 +1415,12 @@ describe('会员与兑换码 OpenAPI 契约', () => {
       Object.keys(spec.paths['/api/v1/account/memberships'] ?? {}),
     ).toEqual(['get']);
     expect(
-      Object.keys(spec.paths['/api/admin/v1/users/{userId}/memberships'] ?? {}),
+      Object.keys(spec.paths['/api/v1/admin/users/{userId}/memberships'] ?? {}),
     ).toEqual(['get']);
   });
   it('创建契约接受Pro／Pro+天数，完整码只在创建响应出现', async () => {
     const spec = await document();
-    const operation = spec.paths['/api/admin/v1/redemption-codes']?.post;
+    const operation = spec.paths['/api/v1/admin/redemption-codes']?.post;
     expect(operation?.requestBody).toMatchObject({
       content: {
         'application/json': {
@@ -1332,7 +1447,7 @@ describe('会员与兑换码 OpenAPI 契约', () => {
   });
   it('码列表公开整数分页与组合筛选，列表／详情均无秘密哈希或凭据', async () => {
     const spec = await document();
-    const listing = spec.paths['/api/admin/v1/redemption-codes']?.get;
+    const listing = spec.paths['/api/v1/admin/redemption-codes']?.get;
     expect(listing).toMatchObject({
       parameters: [
         {
@@ -1359,7 +1474,7 @@ describe('会员与兑换码 OpenAPI 契约', () => {
       listing?.responses['200']?.content['application/json'].schema.properties
         ?.data?.properties?.codes?.items;
     const detail =
-      spec.paths['/api/admin/v1/redemption-codes/{codeId}']?.get?.responses[
+      spec.paths['/api/v1/admin/redemption-codes/{codeId}']?.get?.responses[
         '200'
       ]?.content['application/json'].schema.properties?.data;
     for (const model of [code, detail]) {
@@ -1381,7 +1496,7 @@ describe('会员与兑换码 OpenAPI 契约', () => {
       expect(JSON.stringify(model)).not.toMatch(/codeHash|token|password/);
     }
     expect(
-      Object.keys(spec.paths['/api/admin/v1/redemption-codes/{codeId}'] ?? {}),
+      Object.keys(spec.paths['/api/v1/admin/redemption-codes/{codeId}'] ?? {}),
     ).toEqual(['get']);
   });
   it('核销只接收只写 code，幂等／不可用冲突和限流头完整公开', async () => {
@@ -1433,7 +1548,7 @@ describe('会员与兑换码 OpenAPI 契约', () => {
   it('停用契约只支持 true 和原因，不开放恢复／删除／代核销或审计修改', async () => {
     const spec = await document();
     const resource =
-      spec.paths['/api/admin/v1/redemption-codes/{codeId}/status'];
+      spec.paths['/api/v1/admin/redemption-codes/{codeId}/status'];
     expect(Object.keys(resource ?? {})).toEqual(['patch']);
     expect(resource?.patch?.requestBody).toMatchObject({
       content: {
@@ -1450,11 +1565,11 @@ describe('会员与兑换码 OpenAPI 契约', () => {
       },
     });
     for (const path of [
-      '/api/admin/v1/redemption-codes/redeem',
-      '/api/admin/v1/users/{userId}/points',
+      '/api/v1/admin/redemption-codes/redeem',
+      '/api/v1/admin/users/{userId}/points',
     ])
       expect(spec.paths).not.toHaveProperty(path);
-    expect(Object.keys(spec.paths['/api/admin/v1/audit-events'] ?? {})).toEqual(
+    expect(Object.keys(spec.paths['/api/v1/admin/audit-events'] ?? {})).toEqual(
       ['get'],
     );
     const native = Object.keys(spec.paths)

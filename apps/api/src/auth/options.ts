@@ -38,6 +38,17 @@ export function createAuthOptions(input: {
   return {
     appName: 'Folinel',
     baseURL,
+    // 网页版与后台都通过同源网关登录；不关闭库的 Origin／CSRF 校验。
+    trustedOrigins: [
+      ...new Set([
+        'https://app.whispera.ink',
+        'https://admin.whispera.ink',
+        ...(process.env.BETTER_AUTH_TRUSTED_ORIGINS ?? '')
+          .split(',')
+          .map((origin) => origin.trim())
+          .filter(Boolean),
+      ]),
+    ],
     basePath: '/api/auth',
     secret,
     logger: { disabled: true },
@@ -114,7 +125,8 @@ export function createAuthOptions(input: {
         deviceCodeLength: 40,
         userCodeLength: 32,
         verificationUri: 'folinel://login/qr',
-        validateClient: (clientId) => clientId === 'folinel-desktop',
+        validateClient: (clientId) =>
+          clientId === 'folinel-desktop' || clientId === 'folinel-extension',
       }),
       admin({
         ac: adminAccessControl,

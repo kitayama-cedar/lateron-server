@@ -42,19 +42,39 @@ describe('SQLite 基础层（逐测试隔离文件）', () => {
     expect(tables.rows.map((x) => x.name)).toEqual([
       '__drizzle_migrations',
       'account',
-      'ai_ledger',
-      'ai_period',
-      'ai_request',
+      'ai_gift_period',
+      'ai_prompt_settings',
+      'ai_prompt_template',
+      'ai_provider',
+      'ai_provider_usage',
+      'ai_purchase_code',
+      'ai_settings',
       'ai_subscription',
+      'ai_vector_index',
+      'ai_wallet',
+      'ai_wallet_ledger',
+      'ai_wallet_redemption',
+      'ai_wallet_request',
+      'alert_channel',
+      'alert_settings',
       'audit_event',
+      'backup_settings',
       'blocked_email_domain',
+      'browser_article',
+      'browser_body',
+      'browser_library',
       'device_code',
       'membership',
       'membership_point_grant',
       'redemption_code',
       'session',
+      'site_settings',
       'sync_notification_state',
       'user',
+      'vector_document',
+      'vector_provider',
+      'vector_provider_usage',
+      'vector_settings',
       'verification',
     ]);
     expect(await db.select().from(user)).toEqual([]);
@@ -306,5 +326,33 @@ describe('SQLite 基础层（逐测试隔离文件）', () => {
         .values({ id: 'retry', email: 'retry@example.test', name: '重试' });
     });
     expect(await first.db.select().from(user)).toHaveLength(2);
+  });
+  it('openSqliteStore 只读通道启用 query_only，支持并发读并拒绝写入', async () => {
+    const { openSqliteStore } = await import('../src/db/sqlite/store');
+    const path = join(directory, 'wal-read.sqlite');
+    await initializeSqliteDatabase(path);
+    const store = await openSqliteStore(path);
+    try {
+      await store.transaction(async (tx) => {
+        await tx
+          .insert(user)
+          .values({ id: 'reader-1', email: 'r1@example.test', name: '读测试' });
+      });
+      const [first, second] = await Promise.all([
+        store.read((ro) => ro.select().from(user)),
+        store.read((ro) => ro.select().from(user)),
+      ]);
+      expect(first.map((row) => row.id)).toEqual(['reader-1']);
+      expect(second.map((row) => row.id)).toEqual(['reader-1']);
+      await expect(
+        store.read((ro) =>
+          ro
+            .insert(user)
+            .values({ id: 'bad', email: 'bad@example.test', name: '禁写' }),
+        ),
+      ).rejects.toThrow();
+    } finally {
+      await store.close();
+    }
   });
 });

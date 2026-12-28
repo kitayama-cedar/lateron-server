@@ -2,6 +2,7 @@ import { createApp } from './app';
 import { authHandler } from './auth/config';
 import { closeDatabase, db, openDatabase } from './db/sqlite/runtime';
 import { StorageMaintenance } from './maintenance/storage';
+import { closeLibraryEvents } from './routes/library/events';
 
 const port = Number(process.env.API_PORT ?? 8787);
 const hostname = process.env.API_HOST ?? '127.0.0.1';
@@ -23,6 +24,7 @@ try {
   const app = createApp(authHandler)
     .onStop(async () => {
       clearInterval(metrics);
+      closeLibraryEvents();
       await maintenance.stop();
       await closeDatabase();
     })
@@ -42,11 +44,13 @@ try {
   };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
-} catch {
+} catch (error) {
   await maintenance.stop();
   await closeDatabase().catch(() => {});
+  const errorTag =
+    error instanceof Error ? error.name || 'Error' : 'UnknownError';
   process.stderr.write(
-    'SQLite 服务启动失败，请检查数据库文件、显式初始化及服务配置。\n',
+    `SQLite 服务启动失败（${errorTag}），请检查数据库文件、显式初始化及服务配置。\n`,
   );
   process.exitCode = 1;
 }

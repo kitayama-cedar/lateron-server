@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Folinel health, resource metrics and capacity check every 1 minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+RandomizedDelaySec=5s
+AccuracySec=10s
+Persistent=true
+[Install]
+WantedBy=timers.target
