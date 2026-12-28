@@ -245,7 +245,7 @@ class CheckHealthTests(unittest.TestCase):
         text = (DEPLOY_DIR / 'Caddyfile').read_text()
         prod, remainder = text.split('(folinel_api) {', 1)
         snippet, sites = remainder.split('api.whispera.ink {', 1)
-        for domain in ('app.whispera.ink', 'admin.whispera.ink', 'whispera.ink', 'www.whispera.ink'):
+        for domain in ('read.whispera.ink', 'admin.whispera.ink', 'whispera.ink', 'www.whispera.ink'):
             self.assertIn(f'\n{domain} {{', sites)
         # 隔离代理只使用 folinel_api 片段；生产日志定义必须先于第一次 import。
         self.assertNotIn('/var/log/caddy', snippet)

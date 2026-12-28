@@ -53,7 +53,7 @@ Debian / Ubuntu 单机 systemd，公网开放 TCP 80、443，不开放 Bun API �
 | 域名 | 用途 |
 | --- | --- |
 | `whispera.ink` | 测试官网 `/srv/folinel/site`，`www` 跳转根域名 |
-| `app.whispera.ink` | 网页版 `/srv/lateron/web`，同源代理账号 API 与同步 |
+| `read.whispera.ink` | 网页版 `/srv/lateron/web`，同源代理账号 API 与同步 |
 | `admin.whispera.ink` | 后台静态文件，同源代理 API |
 | `api.whispera.ink` | Bun API、统一 HTTP 同步与 SSE |
 
@@ -68,7 +68,7 @@ nano /etc/folinel/api.env
 
 ```dotenv
 BETTER_AUTH_URL=https://api.whispera.ink
-BETTER_AUTH_TRUSTED_ORIGINS=https://app.whispera.ink,https://admin.whispera.ink
+BETTER_AUTH_TRUSTED_ORIGINS=https://read.whispera.ink,https://admin.whispera.ink
 ```
 
 首次部署执行 `bash deploy/systemd.sh new`，统一账号／内容库及其 SQLite 旁文件必须都不存在。正常更新执行 `bash deploy/systemd.sh existing`，先检查 `/var/lib/folinel/folinel.sqlite` 的文件、完整性和迁移版本，再停服复核，按需显式升级同一个库。`existing` 不创建缺失库，服务启动不建库、不迁移。不要用 `new` 或 `reset` 修复更新失败；旧 `/var/lib/folinel-crdt/library.sqlite` 不是部署前置条件。
@@ -103,7 +103,7 @@ caddy validate --config /etc/caddy/Caddyfile
 systemctl reload caddy
 curl -fsS https://api.whispera.ink/health
 curl -fsSI https://whispera.ink/
-curl -fsSI https://app.whispera.ink/zh/checkout
+curl -fsSI https://read.whispera.ink/zh/checkout
 curl -fsSI https://admin.whispera.ink/
 ```
 
@@ -121,7 +121,7 @@ Bun 每分钟向 journald 输出一条 `sqlite_metrics` 聚合 JSON，可用 `jo
 
 网页版与管理后台的 HTTPS 来源在认证配置中显式受信。`BETTER_AUTH_TRUSTED_ORIGINS` 支持逗号分隔的额外明确来源。切换域名时移除旧来源，保留 Better Auth 的 Origin／CSRF 校验。修改此配置后需正常更新并重启 API，无需迁移数据库。
 
-将相邻 `lateron-web` 的 `dist/client/` 独立发布到 `/srv/lateron/web`，同时更新 API、管理后台、`deploy/Caddyfile` 及客户端。测试期插件需与服务端一致使用 `https://app.whispera.ink/extension-authorize` 授权地址。官网仍独立发布。
+将相邻 `lateron-web` 的 `dist/client/` 独立发布到 `/srv/lateron/web`，同时更新 API、管理后台、`deploy/Caddyfile` 及客户端。测试期插件需与服务端一致使用 `https://read.whispera.ink/extension-authorize` 授权地址。官网仍独立发布。
 
 浏览器扩展仅使用网页版授权登录：插件创建 `/api/v1/auth/extension-login/requests`，打开固定 `/extension-authorize?user_code=...` 页面；网页版以本人 Bearer 查看、明确批准或拒绝 `/api/v1/account/extension-login/{review,approve,deny}`，插件每5秒领取 `/api/v1/auth/extension-login/poll`。请求5分钟有效，私有 `deviceCode` 不进入 URL，领取创建独立基础会话，不转交网页版原 token。关闭弹窗后可恢复；领取响应丢失需重新发起。复用现有授权表，无新数据库迁移；发布时配套更新相邻 `lateron-extension` 与 `lateron-web` 静态产物。插件不再提供邮箱密码或扫码入口，桌面 App 的扫码接口保留。
 
@@ -175,7 +175,7 @@ python3 deploy/tests/proxy-smoke.py "$release_root/release"
 
 ### 本轮空服务器重部署（测试环境）
 
-四项目保持相邻目录。选用 **Bun + 单实例 SQLite + systemd + Caddy**，不引入 Docker、Redis 或独立同步服务。官网、Web、后台分别提供静态文件；Web/后台同源调用 API，扩展使用 `api.whispera.ink`，授权页使用 `app.whispera.ink`。官方 API/AI 权限不因官网报价或购买链接配置而改变。Web 当前自配 AI 与历史仅保存在本机，不能当作已接入官方云端任务或跨端问答同步。
+四项目保持相邻目录。选用 **Bun + 单实例 SQLite + systemd + Caddy**，不引入 Docker、Redis 或独立同步服务。官网、Web、后台分别提供静态文件；Web/后台同源调用 API，扩展使用 `api.whispera.ink`，授权页使用 `read.whispera.ink`。官方 API/AI 权限不因官网报价或购买链接配置而改变。Web 当前自配 AI 与历史仅保存在本机，不能当作已接入官方云端任务或跨端问答同步。
 
 构建机安装 Node.js 24、Bun 1.4.4、扩展声明的 pnpm，以及 Playwright Chromium。不要将真实 `.env` 放入上传目录：
 
@@ -186,9 +186,9 @@ bash deploy/build-stack.sh /绝对路径/lateron-staging
 python3 deploy/tests/proxy-smoke.py /绝对路径/lateron-staging/server
 ```
 
-该脚本显式用 `WEBSITE_APP_ORIGIN=https://app.whispera.ink` 构建官网，用 `VITE_WEBSITE_ORIGIN=https://whispera.ink` 构建 Web。官网 canonical 仍指向正式域名，Caddy 对测试站发送 noindex。**这不是正式上线许可**：`lateron-website` 的法律草稿和商业状态保持不变；正式域名发布前仍必须通过 `bun run check:release`，不能拿测试构建绕过。
+该脚本显式用 `WEBSITE_APP_ORIGIN=https://read.whispera.ink` 构建官网，用 `VITE_WEBSITE_ORIGIN=https://whispera.ink` 构建 Web。官网 canonical 仍指向正式域名，Caddy 对测试站发送 noindex。**这不是正式上线许可**：`lateron-website` 的法律草稿和商业状态保持不变；正式域名发布前仍必须通过 `bun run check:release`，不能拿测试构建绕过。
 
-空服务器先按 Caddy 官方安装说明安装服务，再安装 `python3 curl openssl ca-certificates`；确认 systemd 可用，DNS 的根域、www、app、admin、api 都解析到这台服务器（IPv6 也要一致），仅开放 SSH 和 80/443。将构建包上传到服务器的专用发布目录，例如 `/opt/lateron-packages/版本`。以 root 操作：
+空服务器先按 Caddy 官方安装说明安装服务，再安装 `python3 curl openssl ca-certificates`；确认 systemd 可用，DNS 的根域、www、read、admin、api 都解析到这台服务器（IPv6 也要一致），仅开放 SSH 和 80/443。将构建包上传到服务器的专用发布目录，例如 `/opt/lateron-packages/版本`。以 root 操作：
 
 ```bash
 bundle=/opt/lateron-packages/版本

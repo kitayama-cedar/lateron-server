@@ -14,7 +14,7 @@ done
   bun install --frozen-lockfile
   bun run lint
   bun run test
-  WEBSITE_APP_ORIGIN=https://app.whispera.ink bun run build
+  WEBSITE_APP_ORIGIN=https://read.whispera.ink bun run build
   bun run check:bundle
 )
 (
