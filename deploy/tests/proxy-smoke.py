@@ -134,7 +134,7 @@ try {
         (static / 'zh/checkout/index.html').write_text('<html>checkout</html>')
         (static / 'assets/app-Ab123456.js').write_text('/* isolated */' * 100)
         caddyfile = (release / 'deploy/Caddyfile').read_text()
-        for domain, number in [('api.whispera.ink', proxy), ('app.whispera.ink', web_proxy),
+        for domain, number in [('api.whispera.ink', proxy), ('read.whispera.ink', web_proxy),
                                ('admin.whispera.ink', admin_proxy), ('www.whispera.ink', www_proxy),
                                ('whispera.ink', site_proxy)]:
             caddyfile = caddyfile.replace(domain + ' {', f'http://127.0.0.1:{number} {{')

@@ -120,7 +120,7 @@ describe('浏览器插件仅网页版授权登录', () => {
       const code = await create();
       expect(code).toMatchObject({ interval: 5, expiresIn: 300 });
       expect(code.verificationUri).toBe(
-        `https://app.whispera.ink/extension-authorize?user_code=${code.userCode}`,
+        `https://read.whispera.ink/extension-authorize?user_code=${code.userCode}`,
       );
       expect(code.verificationUri).not.toContain(code.deviceCode);
       const inspected = await review(code, current.token);

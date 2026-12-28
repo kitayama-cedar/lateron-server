@@ -68,7 +68,7 @@ admin.whispera.ink {
 	}
 }
 
-app.whispera.ink {
+read.whispera.ink {
 	import folinel_access_log
 	# 账号服务与内容同步；其余路径由网页版独立发布。
 	@backend path /api /api/* /health

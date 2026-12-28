@@ -38,7 +38,7 @@ function signInFrom(origin: string) {
 
 afterEach(() => vi.unstubAllEnvs());
 describe('网页版与管理后台浏览器来源', () => {
-  it.each(['https://app.whispera.ink', 'https://admin.whispera.ink'])(
+  it.each(['https://read.whispera.ink', 'https://admin.whispera.ink'])(
     '允许明确的 %s 来源通过库的来源校验，仍需正确账号密码',
     async (origin) => {
       const response = await browserAuth().handler(signInFrom(origin));
@@ -52,10 +52,11 @@ describe('网页版与管理后台浏览器来源', () => {
   it.each([
     'https://attacker.example',
     'https://whispera.ink',
-    'https://app.whispera.ink.attacker.example',
-    'http://app.whispera.ink',
+    'https://read.whispera.ink.attacker.example',
+    'http://read.whispera.ink',
     'https://app.lateron.app',
     'https://admin.lateron.app',
+    'https://app.whispera.ink',
   ])('拒绝未受信来源 %s，不将 same-origin 声明当作授权', async (origin) => {
     const response = await browserAuth().handler(signInFrom(origin));
     expect(response.status).toBe(403);
@@ -69,7 +70,7 @@ describe('网页版与管理后台浏览器来源', () => {
     );
     const options = createAuthOptions({ database: memoryAdapter({}) });
     expect(options.trustedOrigins).toEqual([
-      'https://app.whispera.ink',
+      'https://read.whispera.ink',
       'https://admin.whispera.ink',
       'http://127.0.0.1:8098',
     ]);
