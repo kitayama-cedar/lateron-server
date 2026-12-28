@@ -44,7 +44,11 @@
 		path_regexp hashed ^/assets/[^/]+-[A-Za-z0-9_-]{8,}\.(js|css|woff2?|png|webp|svg)$
 		file {path}
 	}
-	header @hashed >Cache-Control "public, max-age=31536000, immutable"
+	# 显式 defer 兼容 Debian 自带的 Caddy 2.6，避免把 > 当成头名。
+	header @hashed {
+		Cache-Control "public, max-age=31536000, immutable"
+		defer
+	}
 }
 
 api.whispera.ink {
