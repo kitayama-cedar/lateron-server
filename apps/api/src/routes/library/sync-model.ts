@@ -204,7 +204,7 @@ export const syncContentSchema = t.Object({
   entry_id: libraryEntityIdSchema,
   body_key: bodyKeySchema,
   result_json: t.String({
-    description: '解析结果 JSON 字符串，保留平台扩展元数据。',
+    description: '统一 ParseResult JSON，包含 subtitleResult（已获取的字幕正文或 null）。',
   }),
 });
 export const syncAnnotationSchema = t.Object({

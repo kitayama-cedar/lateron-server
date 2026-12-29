@@ -1,4 +1,5 @@
 import { v5 } from 'uuid';
+import { z } from 'zod';
 import { LibraryError } from './errors';
 import type {
   LibraryOperation,
@@ -11,6 +12,47 @@ type AnnotationOperation = Extract<LibraryOperation, { quote: string }>;
 export interface StoredLibraryArticle extends SyncArticleDto {
   times: Record<string, number>;
 }
+
+const subtitleTrack = z.object({
+  id: z.string(),
+  language: z.string(),
+  name: z.string(),
+  isAutomatic: z.boolean(),
+});
+const format = z.object({
+  kind: z.enum(['video', 'audio', 'image', 'livePhoto', 'unknown']),
+  streamType: z.enum(['muxed', 'videoOnly', 'audioOnly']).optional(),
+});
+const subtitleBody = z.object({
+  sourceUrl: z.string(),
+  platform: z.string(),
+  usedBrowser: z.boolean(),
+  track: subtitleTrack,
+  cues: z.array(
+    z.object({ start: z.number(), duration: z.number(), text: z.string() }),
+  ),
+});
+const savedResult = z.object({
+  sourceUrl: z.string(),
+  platform: z.string().min(1),
+  title: z.string(),
+  content: z.string(),
+  type: z.enum([
+    'richtext',
+    'video',
+    'image',
+    'music',
+    'multimedia',
+    'unknown',
+  ]),
+  usedBrowser: z.boolean(),
+  media: z.array(format.extend({ url: z.string().min(1) })),
+  formatsWithoutUrl: z
+    .array(format.extend({ url: z.never().optional() }))
+    .optional(),
+  subtitles: z.array(subtitleTrack).optional(),
+  subtitleResult: subtitleBody.nullable(),
+});
 
 export function saveArticle(
   op: SaveOperation,
@@ -26,8 +68,18 @@ export function saveArticle(
   )
     throw new LibraryError('INVALID_REQUEST');
   try {
-    const metadata = JSON.parse(op.resultJson);
-    if (metadata?.schemaVersion !== 1 || metadata.canonicalUrl !== op.url)
+    const metadata = savedResult.parse(JSON.parse(op.resultJson));
+    const source = URL.parse(metadata.sourceUrl);
+    const subtitle = metadata.subtitleResult;
+    if (
+      !source ||
+      !['https:', 'http:'].includes(source.protocol) ||
+      source.username ||
+      source.password ||
+      (subtitle &&
+        (subtitle.sourceUrl !== metadata.sourceUrl ||
+          subtitle.platform !== metadata.platform))
+    )
       throw new LibraryError('INVALID_REQUEST');
   } catch {
     throw new LibraryError('INVALID_REQUEST');

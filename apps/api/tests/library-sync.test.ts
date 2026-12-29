@@ -46,7 +46,16 @@ const save = {
   cover: null,
   revision: randomUUID(),
   refresh: false,
-  resultJson: JSON.stringify({ schemaVersion: 1, canonicalUrl: url }),
+  resultJson: JSON.stringify({
+    platform: 'generic_web',
+    type: 'richtext',
+    title: '测试',
+    content: '',
+    sourceUrl: url,
+    media: [],
+    usedBrowser: true,
+    subtitleResult: null,
+  }),
   time: 1000000,
 };
 
@@ -124,6 +133,84 @@ async function subscribe(actor: typeof web) {
   expect(await next()).toMatch(/event: ?update/);
   return { next, close: () => reader.cancel() };
 }
+
+it('拒绝旧收藏，按原样同步分轨媒体和字幕正文', async () => {
+  await json(plugin, 'body/put', { key, markdown });
+  const legacy = JSON.stringify({ schemaVersion: 1, canonicalUrl: url });
+  expect(
+    (
+      await request(plugin, 'exchange', {
+        operation: { ...save, resultJson: legacy },
+      })
+    ).status,
+  ).toBe(422);
+  const track = {
+    id: 'a.en',
+    language: 'en',
+    name: 'English',
+    isAutomatic: true,
+  };
+  const sourceUrl = 'https://example.test/resolved';
+  const result = {
+    platform: 'youtube',
+    type: 'video',
+    title: '测试',
+    content: '',
+    sourceUrl,
+    usedBrowser: true,
+    media: [
+      {
+        kind: 'video',
+        streamType: 'videoOnly',
+        url: 'https://example.test/video',
+        headers: {},
+        backupUrls: [],
+      },
+    ],
+    formatsWithoutUrl: [
+      { kind: 'audio', streamType: 'audioOnly', formatId: '140' },
+    ],
+    subtitles: [track],
+    subtitleResult: {
+      platform: 'youtube',
+      sourceUrl,
+      usedBrowser: true,
+      track,
+      cues: [{ start: 1.25, duration: 2, text: 'Hello' }],
+    },
+  };
+  const resultJson = JSON.stringify(result);
+  for (const invalid of [
+    {
+      ...result,
+      formatsWithoutUrl: [
+        { ...result.formatsWithoutUrl[0], url: 'unexpected' },
+      ],
+    },
+    { ...result, subtitles: [{ ...track, isAutomatic: 'yes' }] },
+    {
+      ...result,
+      subtitleResult: {
+        ...result.subtitleResult,
+        cues: [{ start: '1.25', duration: 2, text: 'Hello' }],
+      },
+    },
+  ]) {
+    expect(
+      (
+        await request(plugin, 'exchange', {
+          operation: { ...save, resultJson: JSON.stringify(invalid) },
+        })
+      ).status,
+    ).toBe(422);
+  }
+  expect(await write(plugin, { ...save, resultJson })).toEqual({
+    changed: true,
+  });
+  expect((await read()).articles).toMatchObject([
+    { content: { result_json: resultJson } },
+  ]);
+});
 
 it('插件收藏唤醒网页，网页修改唤醒插件，断线后立即补拉；不跨账号或回送自身', async () => {
   const browser = await subscribe(web),

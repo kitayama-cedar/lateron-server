@@ -271,6 +271,13 @@ void main() {
     const text = '标注';
     final key = articleBodyKey(text, shared: false);
     await post('body/put', {'key': key, 'markdown': text});
+    const sourceUrl = 'https://example.org/resolved';
+    const track = {
+      'id': 'en',
+      'language': 'en',
+      'name': 'English',
+      'isAutomatic': false,
+    };
     final save = {
       'key': key,
       'url': url,
@@ -279,7 +286,34 @@ void main() {
       'summary': text,
       'author': '',
       'revision': '1',
-      'resultJson': jsonEncode({'schemaVersion': 1, 'canonicalUrl': url}),
+      'resultJson': jsonEncode({
+        'platform': 'youtube',
+        'type': 'video',
+        'title': '测试',
+        'content': '',
+        'sourceUrl': sourceUrl,
+        'usedBrowser': true,
+        'media': [
+          {
+            'kind': 'audio',
+            'streamType': 'audioOnly',
+            'url': 'https://example.org/audio',
+          },
+        ],
+        'formatsWithoutUrl': [
+          {'kind': 'video', 'streamType': 'videoOnly', 'formatId': '137'},
+        ],
+        'subtitles': [track],
+        'subtitleResult': {
+          'sourceUrl': sourceUrl,
+          'platform': 'youtube',
+          'track': track,
+          'usedBrowser': true,
+          'cues': [
+            {'start': 1.25, 'duration': 0.5, 'text': 'Hello'},
+          ],
+        },
+      }),
     };
     await write('save', 100, save);
     final anchors = [
@@ -308,6 +342,14 @@ void main() {
     }
 
     await pull();
+    expect(
+      visibleRow(
+        handler.value,
+        rowKey('content_bodies', ['entry']),
+      )?['result_json'],
+      save['resultJson'],
+    );
+
     final note = rowKey('article_notes', ['entry']);
     expect(visibleRow(handler.value, note)?['body'], '原笔记');
     final id = selectionKey('entry', text, anchors);
@@ -1301,10 +1343,7 @@ void main() {
 
   test('可配置全局 SSE 上限生效并记录 sseMaxGlobal 与 sseRejected 指标', () async {
     await server.close();
-    expect(
-      () => startServer(maxGlobalSse: 0),
-      throwsRangeError,
-    );
+    expect(() => startServer(maxGlobalSse: 0), throwsRangeError);
     await startServer(
       maxGlobalSse: 2,
       authorize: (token) async => token.substring(7),
@@ -1401,7 +1440,16 @@ void main() {
         'kind': 'article',
         'revision': 'r1',
         'key': key,
-        'resultJson': jsonEncode({'schemaVersion': 1, 'canonicalUrl': url}),
+        'resultJson': jsonEncode({
+          'platform': 'generic_web',
+          'type': 'richtext',
+          'title': '测试',
+          'content': '',
+          'sourceUrl': url,
+          'media': [],
+          'usedBrowser': true,
+          'subtitleResult': null,
+        }),
         'refresh': false,
       },
     });
@@ -1657,7 +1705,10 @@ void main() {
     expect(snapshot['dbWriteCount'], 2);
     expect(snapshot['dbWriteWindowCount'], 2);
     expect(snapshot['dbWriteElapsedUs'], greaterThanOrEqualTo(0));
-    expect(snapshot['dbWriteWindowMaxUs'], greaterThanOrEqualTo(snapshot['dbWriteWindowP95Us']!));
+    expect(
+      snapshot['dbWriteWindowMaxUs'],
+      greaterThanOrEqualTo(snapshot['dbWriteWindowP95Us']!),
+    );
     expect(snapshot.values, everyElement(isA<int>()));
 
     // 快照后窗口清零，累计计数保留
@@ -1698,7 +1749,13 @@ void main() {
     final doc = CRDTDocument(documentId: libraryId);
     addTearDown(doc.dispose);
     libraryHandler(doc).dispatch(
-      rowEvent('content_bodies', ['a-compress'], {'body_key': key}, 1, create: true),
+      rowEvent(
+        'content_bodies',
+        ['a-compress'],
+        {'body_key': key},
+        1,
+        create: true,
+      ),
     );
     final pushRes = await http.post(
       baseUri.resolve('/api/v1/account/library/crdt/push'),

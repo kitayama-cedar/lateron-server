@@ -11,6 +11,86 @@ String _text(Object? value, {bool empty = false}) {
   return value;
 }
 
+bool _validTrack(Object? track) =>
+    track is Map &&
+    track['id'] is String &&
+    track['language'] is String &&
+    track['name'] is String &&
+    track['isAutomatic'] is bool;
+
+bool _validFormat(Object? item) =>
+    item is Map &&
+    {
+      'video',
+      'audio',
+      'image',
+      'livePhoto',
+      'unknown',
+    }.contains(item['kind']) &&
+    (!item.containsKey('streamType') ||
+        {'muxed', 'videoOnly', 'audioOnly'}.contains(item['streamType']));
+
+bool _validCue(Object? cue) =>
+    cue is Map &&
+    cue['start'] is num &&
+    (cue['start'] as num).isFinite &&
+    cue['duration'] is num &&
+    (cue['duration'] as num).isFinite &&
+    cue['text'] is String;
+
+bool _validParseResult(Object? value) {
+  if (value is! Map || value['sourceUrl'] is! String) return false;
+  final source = Uri.tryParse(value['sourceUrl'] as String);
+  final media = value['media'];
+  final subtitle = value['subtitleResult'];
+  final formats = value['formatsWithoutUrl'];
+  final tracks = value['subtitles'];
+  return source != null &&
+      {'https', 'http'}.contains(source.scheme) &&
+      source.host.isNotEmpty &&
+      source.userInfo.isEmpty &&
+      value['platform'] is String &&
+      (value['platform'] as String).isNotEmpty &&
+      {
+        'richtext',
+        'video',
+        'image',
+        'music',
+        'multimedia',
+        'unknown',
+      }.contains(value['type']) &&
+      value['title'] is String &&
+      value['content'] is String &&
+      value['usedBrowser'] is bool &&
+      media is List &&
+      media.every(
+        (item) =>
+            item is Map &&
+            _validFormat(item) &&
+            item['url'] is String &&
+            (item['url'] as String).isNotEmpty,
+      ) &&
+      (!value.containsKey('formatsWithoutUrl') ||
+          (formats is List &&
+              formats.every(
+                (item) =>
+                    item is Map &&
+                    _validFormat(item) &&
+                    !item.containsKey('url'),
+              ))) &&
+      (!value.containsKey('subtitles') ||
+          (tracks is List && tracks.every(_validTrack))) &&
+      value.containsKey('subtitleResult') &&
+      (subtitle == null ||
+          (subtitle is Map &&
+              subtitle['platform'] == value['platform'] &&
+              subtitle['sourceUrl'] == value['sourceUrl'] &&
+              subtitle['usedBrowser'] is bool &&
+              _validTrack(subtitle['track']) &&
+              subtitle['cues'] is List &&
+              (subtitle['cues'] as List).every(_validCue)));
+}
+
 // 浏览器只读写阅读业务字段。二进制日志、快照与归并都由原账号的 CRDT 文档处理。
 class ExtensionLibrary {
   ExtensionLibrary(LibraryState state) : view = libraryView(state);
@@ -177,9 +257,7 @@ class ExtensionLibrary {
       }
       final metadata = _text(op['resultJson']);
       final parsed = jsonDecode(metadata);
-      if (parsed is! Map ||
-          parsed['schemaVersion'] != 1 ||
-          parsed['canonicalUrl'] != url) {
+      if (!_validParseResult(parsed)) {
         throw const FormatException('元数据无效');
       }
       final key = checkedBodyKey(op['key']);

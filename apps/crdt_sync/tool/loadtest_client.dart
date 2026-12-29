@@ -1970,7 +1970,16 @@ final class AccountWorker {
         {
           'entry_id': entryId,
           'body_key': bodyKey,
-          'result_json': jsonEncode({'schemaVersion': 1, 'canonicalUrl': url}),
+          'result_json': jsonEncode({
+            'platform': 'generic_web',
+            'type': 'richtext',
+            'title': '测试',
+            'content': '',
+            'sourceUrl': url,
+            'media': [],
+            'usedBrowser': true,
+            'subtitleResult': null,
+          }),
         },
         savedMicros,
         create: true,

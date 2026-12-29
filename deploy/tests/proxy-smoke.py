@@ -197,7 +197,7 @@ try {
                 operation = {'type': 'save', 'entry': entry, 'key': key, 'url': url,
                              'title': '隔离测试文章', 'summary': '', 'author': '', 'kind': 'article',
                              'cover': None, 'revision': str(uuid.uuid4()), 'refresh': False,
-                             'resultJson': json.dumps({'schemaVersion': 1, 'canonicalUrl': url}),
+                             'resultJson': json.dumps({'platform': 'generic_web', 'type': 'richtext', 'title': '测试', 'content': '', 'sourceUrl': url, 'media': [], 'usedBrowser': True, 'subtitleResult': None}),
                              'writer': str(uuid.uuid4()), 'time': 1000000}
                 assert request(proxy, SYNC + 'exchange', {'operation': operation}, native)[0] == {'data': {'changed': True}}
                 update_frame(response)
