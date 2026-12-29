@@ -8,7 +8,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd -P)
 config=/etc/folinel/api.env
 data=/var/lib/folinel
 database=$data/folinel.sqlite
-base=/opt/folinel
+base=/opt/lateron
 units=/etc/systemd/system
 source "$repo/deploy/release-guards.sh"
 getent group folinel >/dev/null || groupadd --system folinel
@@ -32,8 +32,11 @@ fi
 install -d -m 0755 "$base" "$base/releases"
 exec 9>"$base/deploy.lock"
 flock -n 9 || fail '另一次部署正在运行。'
-release=${FOLINEL_RELEASE_DIR:-$base/releases/$(date -u +%Y%m%d%H%M%S)-bun-$$}
-if [[ -z ${FOLINEL_RELEASE_DIR:-} ]]; then bash "$repo/deploy/build-release.sh" "$release"; fi
+release=${LATERON_RELEASE_DIR:-${FOLINEL_RELEASE_DIR:-}}
+if [[ -z $release ]]; then
+  release=$base/releases/lateron-server-$(date -u +%Y%m%d%H%M%S)-$$
+  bash "$repo/deploy/build-release.sh" "$release"
+fi
 check_release "$release" || fail '发布产物不完整或不是统一 Bun sync v1 版本，未停服。'
 run_api_at() {
   local directory=$1
@@ -73,4 +76,4 @@ systemctl enable --now lateron.service
 wait_healthy || fail '统一 API 健康检查失败。'
 retire_legacy_service || fail '统一 API 已健康，但旧同步 unit 退役失败。'
 stopping=no
-echo 'Folinel Bun API / HTTP 同步 / SSE 已启动；旧独立同步 unit 已退役，旧数据保留。请同步发布 Caddy 配置。'
+echo 'Lateron Bun API / HTTP 同步 / SSE 已启动；旧独立同步 unit 已退役，旧数据保留。请同步发布 Caddy 配置。'

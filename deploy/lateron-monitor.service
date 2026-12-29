@@ -1,12 +1,12 @@
 [Unit]
-Description=Folinel health, latency, memory and capacity check
+Description=Lateron health, latency, memory and capacity check
 After=network.target
 
 [Service]
 Type=oneshot
 EnvironmentFile=-/etc/folinel/api.env
 EnvironmentFile=-/etc/folinel/monitor.env
-ExecStart=/usr/bin/python3 /opt/folinel/current/deploy/check-health.py
+ExecStart=/usr/bin/python3 /opt/lateron/current/deploy/check-health.py
 User=root
 Group=root
 SuccessExitStatus=0 1 2

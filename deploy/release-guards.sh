@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # 由 systemd.sh 加载；只接受明确标记为 Bun / HTTP sync v1 的发布，历史双服务包不能回滚到统一内容库。
-FOLINEL_RELEASE_MARKER=folinel-release-v2-bun-sync-v1
+LATERON_RELEASE_MARKER=lateron-release-v2-bun-sync-v1
 
 check_release() {
-  local directory=$1 marker=$1/.folinel-managed-release
-  [[ -f $marker && ! -L $marker && $(<"$marker") == "$FOLINEL_RELEASE_MARKER" &&
+  local directory=$1 marker=$1/.lateron-managed-release expected=$LATERON_RELEASE_MARKER
+  if [[ ! -e $marker && ! -L $marker ]]; then
+    marker=$directory/.folinel-managed-release
+    expected=folinel-release-v2-bun-sync-v1
+  fi
+  [[ -f $marker && ! -L $marker && $(<"$marker") == "$expected" &&
      -x $directory/bun && -f $directory/apps/api/src/index.ts &&
      -s $directory/apps/admin/dist/index.html && -s $directory/deploy/lateron.service &&
      ! -e $directory/apps/crdt_sync && ! -e $directory/deploy/lateron-crdt.service ]]

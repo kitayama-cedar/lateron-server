@@ -73,7 +73,9 @@ BETTER_AUTH_TRUSTED_ORIGINS=https://read.whispera.ink,https://admin.whispera.ink
 
 首次部署执行 `bash deploy/systemd.sh new`，统一账号／内容库及其 SQLite 旁文件必须都不存在。正常更新执行 `bash deploy/systemd.sh existing`，先检查 `/var/lib/folinel/folinel.sqlite` 的文件、完整性和迁移版本，再停服复核，按需显式升级同一个库。`existing` 不创建缺失库，服务启动不建库、不迁移。不要用 `new` 或 `reset` 修复更新失败；旧 `/var/lib/folinel-crdt/library.sqlite` 不是部署前置条件。
 
-先构建 Bun API 和后台，再停服切换。可在与目标架构匹配的 Linux 构建机运行 `bash deploy/build-release.sh /绝对路径/新发布目录`，上传完整产物后通过 `FOLINEL_RELEASE_DIR=/opt/folinel/releases/版本` 指定。发布标记必须为 `folinel-release-v2-bun-sync-v1`。发布包包含 Bun、配置模板、SQLite 初始化及检查脚本、单一 `lateron.service` 和运维脚本，不包含 Dart 服务、真实 `.env`、业务库、部署测试或压测产物。可在本机先运行下文的隔离代理检查。
+先构建 Bun API 和后台，再停服切换。可在与目标架构匹配的 Linux 构建机运行 `bash deploy/build-release.sh /绝对路径/新发布目录`，上传完整产物后通过 `LATERON_RELEASE_DIR=/opt/lateron/releases/版本` 指定。发布标记必须为 `lateron-release-v2-bun-sync-v1`。发布包包含 Bun、配置模板、SQLite 初始化及检查脚本、单一 `lateron.service` 和运维脚本，不包含 Dart 服务、真实 `.env`、业务库、部署测试或压测产物。可在本机先运行下文的隔离代理检查。
+
+从旧发布目录首次切换时，先将 `/opt/lateron/current` 链接到原来运行的发布版本，再将旧的 `/opt/folinel/current` 原子改指 `/opt/lateron/current`，使已有 Caddy 配置和回滚检查跟随当前版本。
 
 协议头使用 `x-folinel-sync-version: 1`；`access` 不要求该头，其余同步接口缺少或不匹配时返回 426。Flutter、网页版、扩展与服务端须配套发布。统一内容库沿用账号库的显式迁移，不转换旧独立服务的日志、快照或正文。
 
@@ -92,7 +94,7 @@ FOLINEL_ALLOW_DATA_RESET=1 bash deploy/systemd.sh reset
 首个超级管理员需在交互终端重新初始化：
 
 ```bash
-(cd /opt/folinel/current/apps/api && runuser -u folinel -- ../../bun --env-file=/etc/folinel/api.env scripts/init-super-admin.ts)
+(cd /opt/lateron/current/apps/api && runuser -u folinel -- ../../bun --env-file=/etc/folinel/api.env scripts/init-super-admin.ts)
 ```
 
 安装同版本 Caddy 配置，在 `/etc/caddy/Caddyfile` 顶层导入 `/etc/caddy/folinel.caddy`；保留其它项目的站点：
@@ -196,7 +198,7 @@ cd "$bundle/server"
 bash deploy/systemd.sh config
 # 编辑 /etc/folinel/api.env：BETTER_AUTH_URL、TRUSTED_ORIGINS、真实 SMTP；不要改固定库路径
 # 新服务器只用 new；后续更新改 existing，绝不靠 reset 排错
-FOLINEL_RELEASE_DIR="$bundle/server" bash deploy/systemd.sh new
+LATERON_RELEASE_DIR="$bundle/server" bash deploy/systemd.sh new
 python3 deploy/publish-static.py website "$bundle/website" /srv/folinel/site
 python3 deploy/publish-static.py web "$bundle/web" /srv/lateron/web
 install -m 0644 deploy/Caddyfile /etc/caddy/folinel.caddy

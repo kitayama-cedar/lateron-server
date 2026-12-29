@@ -18,6 +18,6 @@ cp apps/admin/package.json "$target/apps/admin/"
 tar --exclude='__pycache__' --exclude='*.pyc' --exclude='deploy/tests' --exclude='deploy/loadtest' \
   -cf - deploy | tar -xf - -C "$target"
 install -m 0755 "$(command -v bun)" "$target/bun"
-printf 'folinel-release-v2-bun-sync-v1\n' > "$target/.folinel-managed-release"
+printf 'lateron-release-v2-bun-sync-v1\n' > "$target/.lateron-managed-release"
 (cd "$target" && ./bun install --frozen-lockfile --production --filter @folinel/api)
 printf '已构建发布目录：%s\n' "$target"

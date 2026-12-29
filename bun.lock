@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "folinel-server",
+      "name": "lateron-server",
     },
     "apps/admin": {
       "name": "@folinel/admin",

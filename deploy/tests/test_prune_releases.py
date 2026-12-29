@@ -18,7 +18,7 @@ class ReleasesTest(unittest.TestCase):
             for i in range(6):
                 path = releases / f'release-{i}'
                 path.mkdir()
-                marker = 'folinel-release-v1' if i % 2 else 'folinel-release-v2-bun-sync-v1'
+                marker = 'lateron-release-v2-bun-sync-v1'
                 (path / prune.MARKER).write_text(marker + '\n')
                 os.utime(path, (i + 1, i + 1))
             (root / 'current').symlink_to(releases / 'release-0')

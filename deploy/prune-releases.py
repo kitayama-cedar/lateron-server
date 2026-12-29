@@ -7,7 +7,7 @@ import shutil
 import time
 from pathlib import Path
 
-MARKER = '.folinel-managed-release'
+MARKER = '.lateron-managed-release'
 
 
 def candidates(root, keep=3, min_age_days=7, now=None):
@@ -33,7 +33,7 @@ def candidates(root, keep=3, min_age_days=7, now=None):
         marker = path / MARKER
         if path.is_symlink() or not path.is_dir() or marker.is_symlink():
             continue
-        if marker.is_file() and marker.read_text().strip() in ('folinel-release-v1', 'folinel-release-v2-bun-sync-v1'):
+        if marker.is_file() and marker.read_text().strip() == 'lateron-release-v2-bun-sync-v1':
             managed.append(path)
     managed.sort(key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
     protected.update(managed[:keep])
@@ -43,7 +43,7 @@ def candidates(root, keep=3, min_age_days=7, now=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', type=Path, default=Path('/opt/folinel'))
+    parser.add_argument('--root', type=Path, default=Path('/opt/lateron'))
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
     with (args.root / 'deploy.lock').open('a') as lock:

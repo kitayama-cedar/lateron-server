@@ -87,7 +87,7 @@ def update_frame(response):
 
 
 def main(release):
-    assert (release / '.folinel-managed-release').read_text().strip() == 'folinel-release-v2-bun-sync-v1'
+    assert (release / '.lateron-managed-release').read_text().strip() == 'lateron-release-v2-bun-sync-v1'
     binary = release / 'bun'
     if not binary.is_file() or not os.access(binary, os.X_OK) or not shutil.which('caddy'):
         raise SystemExit('需要发布包内可执行的 Bun 和 PATH 中已安装的 Caddy；不会安装依赖。')
@@ -139,7 +139,7 @@ try {
                                ('whispera.ink', site_proxy)]:
             caddyfile = caddyfile.replace(domain + ' {', f'http://127.0.0.1:{number} {{')
         caddyfile = caddyfile.replace('127.0.0.1:8787', f'127.0.0.1:{port}')
-        for root in ['/srv/folinel/site', '/srv/lateron/web', '/opt/folinel/current/apps/admin/dist']:
+        for root in ['/srv/folinel/site', '/srv/lateron/web', '/opt/lateron/current/apps/admin/dist']:
             caddyfile = caddyfile.replace(root, str(static))
         caddyfile = caddyfile.replace('/var/log/caddy/folinel-access.log', f'{temp}/access.log')
         config = Path(temp) / 'Caddyfile'

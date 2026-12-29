@@ -1,12 +1,12 @@
 [Unit]
-Description=Folinel off-site SQLite hot backup to S3-compatible storage
+Description=Lateron off-site SQLite hot backup to S3-compatible storage
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 EnvironmentFile=-/etc/folinel/api.env
-ExecStart=/usr/bin/python3 /opt/folinel/current/deploy/backup-databases.py
+ExecStart=/usr/bin/python3 /opt/lateron/current/deploy/backup-databases.py
 User=root
 Group=root
 NoNewPrivileges=yes

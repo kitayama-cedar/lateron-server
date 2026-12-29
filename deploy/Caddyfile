@@ -65,7 +65,7 @@ admin.whispera.ink {
 		import folinel_api
 	}
 	handle {
-		root * /opt/folinel/current/apps/admin/dist
+		root * /opt/lateron/current/apps/admin/dist
 		import lateron_static
 		header X-Robots-Tag "noindex, nofollow"
 		file_server

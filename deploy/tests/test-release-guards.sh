@@ -75,13 +75,15 @@ make_release() {
   chmod +x "$1/bun"
   echo html > "$1/apps/admin/dist/index.html"
   echo unit > "$1/deploy/lateron.service"
-  echo "$FOLINEL_RELEASE_MARKER" > "$1/.folinel-managed-release"
+  echo "folinel-release-v2-bun-sync-v1" > "$1/.folinel-managed-release"
 }
 units=$base/units
 previous=$base/previous
 mkdir "$units"
 make_release "$previous"
 make_release "$base/next"
+rm "$base/next/.folinel-managed-release"
+echo "$LATERON_RELEASE_MARKER" > "$base/next/.lateron-managed-release"
 echo previous-unit > "$units/lateron.service"
 ln -s "$previous" "$base/current"
 state=current
@@ -95,7 +97,7 @@ check_release "$base/next"
 echo folinel-release-v1 > "$previous/.folinel-managed-release"
 reject save_rollback_candidate
 [[ $rollback == no ]]
-echo "$FOLINEL_RELEASE_MARKER" > "$previous/.folinel-managed-release"
+echo "folinel-release-v2-bun-sync-v1" > "$previous/.folinel-managed-release"
 state=pending
 reject save_rollback_candidate
 state=current
@@ -128,7 +130,7 @@ for reason in historic migrated missing old-check-failed health-failed compatibl
   : > "$base/events"
   : > "$base/rollback-events"
   ln -sfnT "$base/next" "$base/current"
-  echo "$FOLINEL_RELEASE_MARKER" > "$previous/.folinel-managed-release"
+  echo "folinel-release-v2-bun-sync-v1" > "$previous/.folinel-managed-release"
   echo current > "$base/old-state"
   echo retained-content > "$database"
   saved=$(mktemp -d "$base/saved.XXXXXX")
