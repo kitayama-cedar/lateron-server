@@ -216,6 +216,17 @@ try {
                 update_frame(response)
                 request(proxy, SYNC + 'body/get', {'key': key}, native, expected=404)
 
+        # 经发布包的真实迁移和代理验证删除释放名额、跨客户端恢复与分页读取。
+        assert request(proxy, SYNC + 'quota', token=native)[0]['data'] == {'used': 0, 'limit': 200}
+        trash = request(web_proxy, SYNC + 'trash', {}, web)[0]['data']
+        assert len(trash['items']) == 1 and trash['items'][0]['entry'] == entry
+        restore = {'type': 'restore', 'entry': entry, 'deletion': trash['items'][0]['deletion'], 'time': 3000000}
+        assert request(proxy, SYNC + 'exchange', {'operation': restore}, plugin)[0]['data']['changed']
+        assert request(proxy, SYNC + 'quota', token=native)[0]['data'] == {'used': 1, 'limit': 200}
+        page = request(web_proxy, SYNC + 'page', {}, web)[0]['data']
+        assert page['next'] is None and [item['entry']['id'] for item in page['articles']] == [entry]
+        assert request(proxy, SYNC + 'body/get', {'key': key}, native)[0]['data']['markdown'] == markdown
+
         # 已退役的路径必须 404，不能被旧代理或兼容路由复活。
         retired = [('GET', '/api/v1/account/library/crdt-access'),
                    ('GET', '/api/v1/account/library/crdt/events'),

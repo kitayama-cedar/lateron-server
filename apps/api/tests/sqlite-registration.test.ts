@@ -642,12 +642,14 @@ describe('SQLite 注册 HTTP 与事务（隔离文件及 SMTP 替身）', () => 
       );
     try {
       const response = await post('register', { email, password });
-      expect(response.status).toBe(500);
+      expect(response.status).toBe(503);
+      expect(response.headers.get('retry-after')).toBe('1');
       expectNoCredentials(response);
       expect(await response.text()).not.toContain('SQLITE');
       expect(await queued).toMatchObject({ code: 'SQLITE_WAIT_TIMEOUT' });
       const timeout = await post('resend', { email });
-      expect(timeout.status).toBe(500);
+      expect(timeout.status).toBe(503);
+      expect(timeout.headers.get('retry-after')).toBe('1');
       expectNoCredentials(timeout);
       expect(smtp.sendRegistrationCode).not.toHaveBeenCalled();
     } finally {

@@ -6,7 +6,7 @@ import {
   libraryBody as body,
   libraryState as library,
 } from '../../db/sqlite/schema';
-import { withSyncOwner } from './access';
+import { withSyncReader } from './access';
 import { LibraryError } from './errors';
 
 const maxArticles = 500;
@@ -40,7 +40,7 @@ function jsonField(path: string, max: number) {
   return sql<unknown>`case when json_valid(${article.data}) then
     case when octet_length(${value}) <= ${max * 4} then ${value} end end`;
 }
-async function sourcesInSnapshot(
+export async function sourcesInSnapshot(
   tx: SqliteTransaction,
   owner: string,
   ids?: readonly string[],
@@ -92,7 +92,7 @@ async function withReader<T>(
   try {
     options.signal?.throwIfAborted();
     // 官方基础 Bearer 检查与所有查询共用短事务；不在事务中重新进入数据库入口。
-    return await withSyncOwner(authorization, async (tx, owner) => {
+    return await withSyncReader(authorization, async (tx, owner) => {
       options.signal?.throwIfAborted();
       const result = await read(tx, owner);
       options.signal?.throwIfAborted();
@@ -107,12 +107,34 @@ async function withReader<T>(
 /** 本人版本和文章元数据来自同一 SQLite 快照，不读取正文。 */
 export function readArticleSnapshot(
   authorization: string,
-  options: ReadOptions = {},
+  options: ReadOptions & { articleId?: string } = {},
 ): Promise<{ version: string; articles: ArticleSource[] }> {
   return withReader(authorization, options, async (tx, owner) => ({
     version: await versionInSnapshot(tx, owner),
-    articles: await sourcesInSnapshot(tx, owner),
+    articles: await sourcesInSnapshot(
+      tx,
+      owner,
+      options.articleId === undefined ? undefined : [options.articleId],
+    ),
   }));
+}
+
+// 仅复核实际送给上游的来源。用户修改阅读进度、分类或其他文章不会改变证据。
+export async function sourcesCurrent(
+  tx: SqliteTransaction,
+  owner: string,
+  sources: readonly ArticleSource[],
+) {
+  if (!sources.length) return true;
+  const selected = new Map(sources.map((s) => [s.id, s]));
+  const current = await sourcesInSnapshot(tx, owner, [...selected.keys()]);
+  return (
+    current.length === selected.size &&
+    current.every((row) => {
+      const old = selected.get(row.id);
+      return old?.bodyKey === row.bodyKey && old.title === row.title;
+    })
+  );
 }
 
 /** 只读取当前本人文章仍引用的正文；旧键、暂存正文和跨账号来源均不可读取。 */

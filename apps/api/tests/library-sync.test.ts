@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { sql } from 'drizzle-orm';
 import { v5 } from 'uuid';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
@@ -9,11 +10,15 @@ import { initializeSqliteDatabase } from '../src/db/sqlite/migrate';
 import { db } from '../src/db/sqlite/runtime';
 import {
   libraryArticle,
+  libraryBody,
   libraryState,
+  libraryTrash,
+  membership,
   session,
   user,
 } from '../src/db/sqlite/schema';
 import { openSqliteStore } from '../src/db/sqlite/store';
+import { recordChange } from '../src/routes/library/changes';
 import { closeLibraryEvents } from '../src/routes/library/events';
 import { deriveLibraryId } from '../src/routes/library/library-id';
 import { collectBodies } from '../src/routes/library/store';
@@ -133,6 +138,172 @@ async function subscribe(actor: typeof web) {
   expect(await next()).toMatch(/event: ?update/);
   return { next, close: () => reader.cancel() };
 }
+
+it('增量按本人版本合并，位置和状态在分页、普通编辑与删除恢复之间一致', async () => {
+  await json(web, 'body/put', { key, markdown });
+  await write(web, save);
+  const before = await read();
+  const raw = () => store.transaction((tx) => tx.select().from(libraryArticle));
+  const original = await raw();
+  const position = {
+    type: 'position',
+    entry,
+    block: 1,
+    text: '测试',
+    fraction: 0,
+    progress: 0.7,
+    time: 2000000,
+  };
+  await write(web, position);
+  await write(phone, {
+    type: 'flag',
+    entry,
+    field: 'is_read',
+    value: true,
+    time: 3000000,
+  });
+  expect(await write(web, { ...position, time: 1500000 })).toEqual({
+    changed: false,
+  });
+  expect(await raw()).toEqual(original);
+  const current = await read();
+  const changes = (version: string) => json(phone, 'changes', { version });
+  expect(await changes(before.version)).toEqual({
+    reset: false,
+    version: current.version,
+    articles: current.articles,
+    deleted: [],
+  });
+  expect(await json(web, 'page', {})).toMatchObject({
+    articles: current.articles,
+  });
+  expect(await json(outsider, 'changes', { version: before.version })).toEqual({
+    reset: true,
+  });
+  expect(await changes(current.version)).toMatchObject({
+    articles: [],
+    deleted: [],
+  });
+  await write(phone, { type: 'note', entry, text: '文', time: 4000000 });
+  await write(web, { type: 'delete', entry, time: 5000000 });
+  const deleted = await read();
+  expect(await changes(current.version)).toMatchObject({
+    articles: [],
+    deleted: [entry],
+  });
+  await write(phone, {
+    type: 'restore',
+    entry,
+    deletion: 5000000,
+    time: 6000000,
+  });
+  await write(phone, {
+    type: 'tagCreate',
+    id: 'new',
+    name: '标签',
+    time: 7000000,
+  });
+  expect(await changes(deleted.version)).toMatchObject({
+    articles: [
+      {
+        position: { progress: 0.7 },
+        entry: { is_read: 1 },
+        note: { body: '文' },
+      },
+    ],
+    deleted: [],
+    collections: { tags: [{ id: 'new' }] },
+  });
+  expect(await changes('expired')).toEqual({ reset: true });
+});
+
+it('历史只保留 1024 次变更与基准版本；超出范围或断档时要求重新分页', async () => {
+  await store.transaction(async (tx) => {
+    await tx.run(
+      sql`with recursive s(i) as (values(1) union all select i+1 from s where i<1025) insert into browser_change select ${owner},i,'v'||i,null,0 from s`,
+    );
+    await recordChange(tx, owner, 'v1026', null, false);
+    await tx
+      .insert(libraryState)
+      .values({ owner, version: 'v1026', collections: '{}' });
+    expect(
+      await tx.all(
+        sql`select count(*) n,min(sequence) first from browser_change`,
+      ),
+    ).toEqual([{ n: 1025, first: 2 }]);
+  });
+  expect(await json(web, 'changes', { version: 'v1' })).toEqual({
+    reset: true,
+  });
+  expect(await json(web, 'changes', { version: 'v2' })).toMatchObject({
+    reset: false,
+    version: 'v1026',
+  });
+  await store.transaction((tx) =>
+    tx.run(sql`delete from browser_change where sequence=17`),
+  );
+  expect(await json(web, 'changes', { version: 'v2' })).toEqual({
+    reset: true,
+  });
+});
+
+it('字幕收藏按文章和账号隔离，使用设备时间处理修改、重试和删除', async () => {
+  const sentence = {
+    id: randomUUID(),
+    startMs: 0,
+    endMs: Number.MAX_SAFE_INTEGER,
+    text: '测试字幕',
+    sourceUrl: 'https://example.test/watch?v=1',
+    translation: '',
+    note: '',
+  };
+  const put = { type: 'sentencePut', entry, time: save.time + 1, ...sentence };
+  const remove = {
+    type: 'sentenceDelete',
+    entry,
+    id: sentence.id,
+    time: put.time + 2,
+  };
+  for (const actor of [plugin, outsider]) {
+    await json(actor, 'body/put', { key, markdown });
+    await write(actor, save);
+  }
+  for (const invalid of [
+    { id: 'bad' },
+    { endMs: 0 },
+    { startMs: -1 },
+    { startMs: 0.5 },
+    { endMs: Number.MAX_SAFE_INTEGER + 1 },
+    { sourceUrl: 'javascript:alert(1)' },
+    { sourceUrl: 'https://user@example.test/' },
+    { sourceUrl: 'https://' },
+  ]) {
+    expect(
+      (await request(plugin, 'exchange', { operation: { ...put, ...invalid } }))
+        .status,
+    ).toBe(422);
+  }
+  expect(await write(plugin, put)).toEqual({ changed: true });
+  expect(await write(web, put)).toEqual({ changed: false });
+  expect((await read()).articles).toMatchObject([{ sentences: [sentence] }]);
+  expect((await read(outsider)).articles[0]).not.toHaveProperty('sentences');
+  const edit = { ...put, time: put.time + 1, translation: '译文', note: '注' };
+  await write(web, edit);
+  expect(await write(plugin, put)).toEqual({ changed: false });
+  expect((await read()).articles).toMatchObject([
+    { sentences: [{ ...sentence, translation: '译文', note: '注' }] },
+  ]);
+  expect(await write(plugin, remove)).toEqual({ changed: true });
+  expect(await write(web, edit)).toEqual({ changed: false });
+  expect(await write(web, remove)).toEqual({ changed: false });
+  expect((await read()).articles).toMatchObject([{ sentences: [] }]);
+  await write(web, { ...put, time: remove.time + 1 });
+  await write(web, { type: 'delete', entry, time: remove.time + 2 });
+  expect(await write(web, { ...put, time: remove.time + 3 })).toEqual({
+    changed: false,
+  });
+  expect((await read()).articles).toEqual([]);
+});
 
 it('拒绝旧收藏，按原样同步分轨媒体和字幕正文', async () => {
   await json(plugin, 'body/put', { key, markdown });
@@ -740,4 +911,208 @@ it('重开隔离库后保留冲突时钟，离线重传不改变编辑时间、�
     expect(await write(web, operation)).toEqual({ changed: false });
   expect(await persisted()).toEqual(stored);
   expect(await read(phone)).toEqual(before);
+});
+
+it('免费额度在写事务内执行，移入回收站释放名额，满额不能恢复', async () => {
+  await json(web, 'body/put', { key, markdown });
+  await store.transaction((tx) =>
+    tx.insert(libraryArticle).values(
+      Array.from({ length: 199 }, (_, i) => ({
+        owner,
+        id: `seed-${i}`,
+        saved: 1,
+        data: '{}',
+      })),
+    ),
+  );
+  const anotherUrl = `${url}/other`;
+  const another = {
+    ...save,
+    url: anotherUrl,
+    entry: v5(JSON.stringify(['folinel.entry.v1', anotherUrl]), v5.URL),
+  };
+  const attempts = await Promise.all(
+    [save, another].map((operation) => request(web, 'exchange', { operation })),
+  );
+  expect(attempts.map((r) => r.status).sort()).toEqual([200, 409]);
+  const [accepted, rejected] =
+    attempts[0]?.status === 200 ? [save, another] : [another, save];
+  await write(web, {
+    type: 'note',
+    entry: accepted.entry,
+    text: '保留',
+    time: 2e6,
+  });
+  await write(web, { type: 'delete', entry: accepted.entry, time: 3e6 });
+  const restore = {
+    type: 'restore',
+    entry: accepted.entry,
+    deletion: 3e6,
+    time: 4e6,
+  };
+  expect(await json(outsider, 'trash', {})).toMatchObject({ items: [] });
+  expect(await json(phone, 'trash', {})).toMatchObject({
+    items: [{ entry: accepted.entry, deletion: 3e6 }],
+  });
+  await write(phone, rejected);
+  expect(
+    await (await request(web, 'exchange', { operation: restore })).json(),
+  ).toMatchObject({ error: { code: 'LIBRARY_ARTICLE_LIMIT' } });
+  await write(web, { type: 'delete', entry: rejected.entry, time: 5e6 });
+  await write(web, restore);
+  expect(await write(web, restore)).toEqual({ changed: false });
+  expect(
+    await write(web, { type: 'delete', entry: accepted.entry, time: 3e6 }),
+  ).toEqual({ changed: false });
+  expect(await json(web, 'quota')).toEqual({ used: 200, limit: 200 });
+  expect(await json(web, 'body/get', { key })).toEqual({ key, markdown });
+});
+
+it.each(['pro', 'pro_plus'] as const)(
+  '%s 可跨过 200 篇，到期后可编辑、读取及减量',
+  async (plan) => {
+    await json(web, 'body/put', { key, markdown });
+    await store.transaction(async (tx) => {
+      await tx.insert(membership).values({
+        userId: owner,
+        plan,
+        expiresAt: new Date(Date.now() + 86400_000),
+      });
+      await tx.insert(libraryArticle).values(
+        Array.from({ length: 200 }, (_, i) => ({
+          owner,
+          id: `seed-${i}`,
+          saved: 1,
+          data: '{}',
+        })),
+      );
+    });
+    await write(web, save);
+    expect(await json(web, 'quota')).toEqual({ used: 201, limit: null });
+    await store.transaction((tx) =>
+      tx.update(membership).set({ expiresAt: new Date(Date.now() - 1) }),
+    );
+    expect(await json(web, 'quota')).toEqual({ used: 201, limit: 200 });
+    await write(web, { ...save, refresh: true, time: 2e6 });
+    await write(web, { type: 'note', entry, text: '已保存', time: 3e6 });
+    expect(await json(web, 'body/get', { key })).toEqual({ key, markdown });
+    await write(web, { type: 'delete', entry, time: 4e6 });
+    expect(await json(web, 'quota')).toEqual({ used: 200, limit: 200 });
+  },
+);
+
+it('恢复完整笔记及有效分类，彻底删除和到期清理保留删除水位', async () => {
+  await json(web, 'body/put', { key, markdown });
+  await write(web, save);
+  await write(web, { type: 'note', entry, text: '保留的笔记', time: 2e6 });
+  await write(web, { type: 'tagCreate', id: 'tag', name: '主题', time: 2e6 });
+  await write(web, {
+    type: 'tag',
+    entry,
+    tag: 'tag',
+    enabled: true,
+    time: 3e6,
+  });
+  await write(web, { type: 'delete', entry, time: 4e6 });
+  await store.transaction(async (tx) => {
+    await tx.update(libraryBody).set({ uploadedAt: 1 });
+    await collectBodies(tx, new Date());
+  });
+  await write(phone, { type: 'restore', entry, time: 5e6, deletion: 4e6 });
+  expect(await read()).toMatchObject({
+    articles: [{ note: { body: '保留的笔记' } }],
+    entry_tags: [{ entry_id: entry, tag_id: 'tag' }],
+  });
+  expect(await json(web, 'body/get', { key })).toEqual({ key, markdown });
+  await write(web, { type: 'delete', entry, time: 6e6 });
+  await write(web, { type: 'purge', entry, time: 7e6, deletion: 6e6 });
+  expect(await json(web, 'trash', {})).toEqual({ items: [], next: null });
+  expect(await write(web, save)).toEqual({ changed: false });
+  await write(web, { ...save, time: 8e6 });
+  await write(web, { type: 'delete', entry, time: 9e6 });
+  await store.transaction((tx) =>
+    tx.update(libraryTrash).set({ expiresAt: Date.now() }),
+  );
+  expect(await json(web, 'trash', {})).toEqual({ items: [], next: null });
+  expect(
+    (
+      await request(web, 'exchange', {
+        operation: { type: 'restore', entry, time: 10e6, deletion: 9e6 },
+      })
+    ).status,
+  ).toBe(404);
+  await store.transaction(async (tx) => {
+    await collectBodies(tx, new Date());
+    expect(await tx.select().from(libraryTrash)).toEqual([]);
+    expect(await tx.select().from(libraryBody)).toEqual([]);
+  });
+  expect(await write(web, save)).toEqual({ changed: false });
+});
+
+it('清理游标跨重启越过同一时刻的一批有效正文，最终回收队尾孤立正文', async () => {
+  await store.transaction(async (tx) => {
+    for (let i = 0; i < 55; i++) {
+      const id = String(i);
+      await tx
+        .insert(libraryBody)
+        .values({ owner, key: id, markdown: '测试', uploadedAt: 1 });
+      if (i < 54)
+        await tx
+          .insert(libraryArticle)
+          .values({ owner, id, bodyKey: id, saved: 1, data: '{}' });
+    }
+    expect(await collectBodies(tx, new Date())).toMatchObject({
+      scanned: 50,
+      deleted: 0,
+    });
+  });
+  await store.close();
+  store = await openSqliteStore(join(directory, 'test.sqlite'));
+  await store.transaction(async (tx) => {
+    expect(await collectBodies(tx, new Date())).toMatchObject({
+      scanned: 5,
+      deleted: 1,
+    });
+    expect(await tx.select().from(libraryBody)).toHaveLength(54);
+  });
+});
+
+it('超过 16 MiB 时按固定版本拉全六篇，拒绝混用变更前的游标', async () => {
+  await json(web, 'body/put', { key, markdown });
+  const ids = [];
+  for (let i = 0; i < 6; i++) {
+    const link = `${url}/${i}`;
+    const id = v5(JSON.stringify(['folinel.entry.v1', link]), v5.URL);
+    await write(web, {
+      ...save,
+      url: link,
+      entry: id,
+      resultJson: JSON.stringify({
+        ...JSON.parse(save.resultJson),
+        content: 'x'.repeat(3 * 1024 * 1024),
+      }),
+    });
+    ids.push(id);
+  }
+  expect((await request(web, 'exchange', { reader: true })).status).toBe(413);
+  type Page = {
+    articles: { entry: { id: string } }[];
+    next: { version: string; offset: number; after: string | null } | null;
+  };
+  const first = await json<Page>(web, 'page', {});
+  expect(first.next).toBeTruthy();
+  const found = first.articles.map((a) => a.entry.id);
+  let cursor = first.next;
+  while (cursor) {
+    const page = await json<Page>(web, 'page', { cursor });
+    found.push(...page.articles.map((a) => a.entry.id));
+    cursor = page.next;
+  }
+  expect(found.sort()).toEqual(ids.sort());
+  await write(web, { type: 'note', entry: ids[0], time: 2e6, text: '修改' });
+  expect((await request(web, 'page', { cursor: first.next })).status).toBe(409);
+  expect(await json(outsider, 'page', {})).toMatchObject({
+    articles: [],
+    next: null,
+  });
 });

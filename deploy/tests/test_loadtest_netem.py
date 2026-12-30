@@ -359,7 +359,6 @@ class NetemRootlessSmokeTests(unittest.TestCase):
             'def on_term(signum, _):\n'
             '    global count\n'
             '    count += 1\n'
-            '    print(f"GOT_TERM={count}", flush=True)\n'
             'signal.signal(signal.SIGTERM, on_term)\n'
             'print("CLIENT_READY", flush=True)\n'
             'deadline = time.monotonic() + 10\n'

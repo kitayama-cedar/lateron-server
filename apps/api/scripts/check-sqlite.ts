@@ -21,19 +21,18 @@ try {
         'select hash, created_at from __drizzle_migrations order by created_at',
       )
       .all();
-    const { tables, pending } = migrationState(
+    const { tables, views, pending } = migrationState(
       history as { hash: string; created_at: number }[],
       true,
     );
+    const lookup = db.prepare(
+      'select 1 from sqlite_schema where type = ? and name = ?',
+    );
     for (const table of tables) {
-      if (
-        !db
-          .prepare(
-            "select 1 from sqlite_schema where type = 'table' and name = ?",
-          )
-          .get(table)
-      )
-        throw new Error();
+      if (!lookup.get('table', table)) throw new Error();
+    }
+    for (const view of views) {
+      if (!lookup.get('view', view)) throw new Error();
     }
     console.info(pending ? 'pending' : 'current');
   } finally {

@@ -1,5 +1,21 @@
 # folinel-server 开发约定
 
+## 后端优化进度
+
+继续此任务时先读 [BACKEND_OPTIMIZATION.md](BACKEND_OPTIMIZATION.md) 的「当前进度」和对应编号。用户已授权连续处理本轮 01–15 的源码、测试和隔离验证，暂停或完成时回填进度、验证结果和下一步。后续新增任务按用户确认的范围执行。
+
+## 当前开发基线（2026-12-30）
+
+- 以根目录 [README.md](README.md)、当前源码和测试为准。单实例 Bun 1.4.4 / Elysia 2 RC，Node.js 24 用于开发工具；React / Vite 后台与 API 同版本发布。Bun 统一处理账号、会员、钱包、官方 AI、向量和私人书库。原生、Web、扩展共享 HTTP v1 和 SSE，独立 Dart CRDT 已退役。没有设备绑定或按会员限制设备台数；保留 Better Auth 基础会话与安全撤销。
+- SQLite / libSQL / Drizzle 共用一个本地文件。单写队列，WAL 只读池；一致性读取使用同一只读事务，身份与数据一起核对。注册、换邮箱和找回密码的 SMTP 等待在写事务外。同步按本人 Bearer 隔离，SSE 只唤醒补拉；AI 和向量结算前复核实际来源、权限与钱包。不可记录正文、个人笔记、提示词、回答、凭据、验证码、Cookie 或密钥。
+- 先检查版本、官方文档与现有库，优先复用维护中的实现；先定义契约与失败测试，再做最小业务改动。关键注释和测试说明用中文，代码标识符用英文。路由生成 OpenAPI，成功 `{data}`，错误 `{error:{code,message}}`，Better Auth 原生契约单独处理。变更 schema 用 `bun run --cwd apps/api db:generate --name=名称`，审查 SQL，不手改 Drizzle 元数据。
+- 验证：根目录 `bun run typecheck`、`bun run lint`、`bun run test`、`bun run api:generate`、`bun run build`；涉及部署再跑 `python3 -m unittest discover -s deploy/tests` 和 `bash deploy/tests/test-release-guards.sh`。自动化只用临时库和替身，压测仅回环。面向使用者只维护 README。
+- 源码授权不包含生产操作。未经明确授权不得部署、操作真实库或设备、发送真实邮件、访问真实 AI 或创建收费资源。部署获准后先核对域名、目标主机和版本，常规更新用 `existing`，停服显式迁移并保留数据，启动不自动迁移。历史清空授权已结束，禁止借更新执行 `reset`、删除旧库或恢复旧服务。
+
+## 历史决策归档（以下至文件末尾仅供追溯）
+
+以下按当时决策保留，含旧主机、PostgreSQL、Turso、Dart CRDT、设备管理、会员和早期模块范围。与上方基线冲突的条目均已失效，不能据此扩大权限或更改部署流程。
+
 ## 当前部署目标（2026-12-16）
 
 用户确认 Folinel 官网、管理后台、API 和 CRDT 的生产主机为 `72.18.200.218`。部署前核对 `whispera.ink`、`admin.whispera.ink`、`api.whispera.ink` 的解析和目标主机的当前版本。常规更新使用 `existing`，保留业务数据。历史记录中的旧主机和清库授权不适用于当前部署。

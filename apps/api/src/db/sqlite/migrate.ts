@@ -95,15 +95,20 @@ export function migrationState(
   if (recorded.length >= 21) tables.push('vector_provider_usage');
   if (recorded.length >= 22)
     tables.push('browser_article', 'browser_body', 'browser_library');
-  return { tables, pending: recorded.length < expected.length };
+  if (recorded.length >= 24) tables.push('browser_trash');
+  if (recorded.length >= 25) tables.push('browser_reference', 'browser_sweep');
+  if (recorded.length >= 26)
+    tables.push('browser_change', 'browser_reading', 'browser_stats');
+  const views = recorded.length >= 26 ? ['browser_stats_source'] : [];
+  return { tables, views, pending: recorded.length < expected.length };
 }
 
 async function verifyHistory(tx: SqliteTransaction, allowUpgrade: boolean) {
   const recorded = await tx.all<{ hash: string; created_at: number }>(
     sql`select hash, created_at from __drizzle_migrations order by created_at`,
   );
-  const { tables, pending } = migrationState(recorded, allowUpgrade);
-  for (const table of tables)
+  const { tables, views, pending } = migrationState(recorded, allowUpgrade);
+  for (const table of [...tables, ...views])
     await tx.all(sql`select * from ${sql.identifier(table)} limit 0`);
   if (recorded.length >= 16) {
     if (recorded.length < 21) {
@@ -122,6 +127,18 @@ async function verifyHistory(tx: SqliteTransaction, allowUpgrade: boolean) {
   }
   if (recorded.length >= 23)
     await tx.all(sql`select notice from site_settings limit 0`);
+  if (recorded.length >= 25) {
+    const triggers = await tx.all(
+      sql`select name from sqlite_schema where type='trigger' and name in ('article_ref_insert','article_ref_update','article_ref_delete','trash_ref_insert','trash_ref_update','trash_ref_delete')`,
+    );
+    if (triggers.length !== 6) throw new Error('正文引用触发器缺失。');
+  }
+  if (recorded.length >= 26) {
+    const triggers = await tx.all(
+      sql`select name from sqlite_schema where type='trigger' and name in ('article_stats_insert','article_stats_update','article_stats_delete')`,
+    );
+    if (triggers.length !== 3) throw new Error('文章统计触发器缺失。');
+  }
   if ((await tx.all(sql`pragma foreign_key_check`)).length)
     throw new Error('SQLite 外键检查失败。');
   return pending;

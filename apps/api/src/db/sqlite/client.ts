@@ -67,6 +67,10 @@ export async function openSqliteReadDatabase(path: string) {
     });
     await client.execute('PRAGMA query_only = ON');
     await client.execute('PRAGMA busy_timeout = 1000');
+    // Drizzle 0.45 的 libSQL 会话直接调用 client.transaction()，默认会争抢写锁。
+    // 只读池固定走 libSQL 官方 read 模式，由驱动持有同一连接直到提交或回滚。
+    const begin = client.transaction.bind(client);
+    client.transaction = () => begin('read');
     return {
       client,
       db: drizzle({ client, schema }),

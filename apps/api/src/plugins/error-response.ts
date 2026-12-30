@@ -1,4 +1,5 @@
 import { NotFound, ParseError, ValidationError } from 'elysia';
+import { SqliteStoreError } from '../db/sqlite/store';
 
 import {
   LibraryError,
@@ -7,6 +8,20 @@ import {
 
 // 不返回异常对象，避免错误原文、路径或查询参数进入响应。
 export function publicErrorResponse(error: unknown): Response {
+  if (
+    error instanceof SqliteStoreError &&
+    ['SQLITE_QUEUE_FULL', 'SQLITE_WAIT_TIMEOUT', 'SQLITE_UNAVAILABLE'].includes(
+      error.code,
+    )
+  ) {
+    return Response.json(
+      { error: { code: 'SERVICE_BUSY', message: '服务繁忙，请稍后重试。' } },
+      {
+        status: 503,
+        headers: { 'cache-control': 'no-store', 'retry-after': '1' },
+      },
+    );
+  }
   const [status, code, message]: [number, string, string] =
     error instanceof LibraryError
       ? [libraryErrors[error.code][0], error.code, libraryErrors[error.code][1]]

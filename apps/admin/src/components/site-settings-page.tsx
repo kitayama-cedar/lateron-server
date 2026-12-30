@@ -150,7 +150,7 @@ export function SiteSettingsPage() {
         <ConfirmAction
           action={{
             title: "发布官网配置",
-            description: `将更新下载、定价和公告。已配置 ${Object.keys(draft.releases.artifacts).length} 个下载入口、${[draft.pricing.pro, ...Object.values(draft.pricing.packs ?? {})].filter((item) => item?.checkoutUrl).length} 个购买入口；${draft.notice ? "发布公告（按起止时间生效）" : "不展示公告"}。请确认这些链接可以公开访问。`,
+            description: `将更新下载、定价和公告。已配置 ${Object.keys(draft.releases.artifacts).length} 个下载入口、${[draft.pricing.pro, draft.pricing.proPlus, ...Object.values(draft.pricing.packs ?? {})].filter((item) => item?.checkoutUrl).length} 个购买入口；${draft.notice ? "发布公告（按起止时间生效）" : "不展示公告"}。请确认这些链接可以公开访问。`,
             label: "确认发布",
             run: async () => {
               const saved = await api<SiteSettings>(endpoint, {
@@ -356,6 +356,9 @@ function Choice({
 }
 
 function PricingFields({ pricing }: Pick<SiteSettings, "pricing">) {
+  const [hidePlusOriginal, setHidePlusOriginal] = useState(
+    pricing.proPlus?.originalPrice === null
+  )
   const [hideOriginal, setHideOriginal] = useState(
     pricing.pro?.originalPrice === null
   )
@@ -384,7 +387,7 @@ function PricingFields({ pricing }: Pick<SiteSettings, "pricing">) {
             />
           </Field>
           <Choice
-            label="早鸟标记"
+            label="Pro 早鸟标记"
             name="pro.earlyBirdActive"
             value={pricing.pro?.earlyBirdActive}
           />
@@ -414,6 +417,44 @@ function PricingFields({ pricing }: Pick<SiteSettings, "pricing">) {
               name="pro.checkoutUrl"
               label="Pro 支付链接"
               value={pricing.pro?.checkoutUrl}
+            />
+          </div>
+          <Field label="Pro+ 价格">
+            <input
+              name="proPlus.price"
+              maxLength={80}
+              defaultValue={pricing.proPlus?.price}
+            />
+          </Field>
+          <Choice
+            label="Pro+ 早鸟标记"
+            name="proPlus.earlyBirdActive"
+            value={pricing.proPlus?.earlyBirdActive}
+          />
+          <div>
+            <Field label="Pro+ 原价">
+              <input
+                name="proPlus.originalPrice"
+                maxLength={80}
+                defaultValue={pricing.proPlus?.originalPrice ?? ""}
+                disabled={hidePlusOriginal}
+              />
+            </Field>
+            <label className="mt-2 flex items-center gap-2 text-xs">
+              <input
+                type="checkbox"
+                name="hidePlusOriginal"
+                checked={hidePlusOriginal}
+                onChange={(event) => setHidePlusOriginal(event.target.checked)}
+              />
+              隐藏 Pro+ 原价
+            </label>
+          </div>
+          <div className="col-span-full">
+            <LinkField
+              name="proPlus.checkoutUrl"
+              label="Pro+ 支付链接"
+              value={pricing.proPlus?.checkoutUrl}
             />
           </div>
         </div>

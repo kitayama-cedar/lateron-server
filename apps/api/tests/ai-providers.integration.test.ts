@@ -388,7 +388,7 @@ it('钱包统计按上海自然月及预留时间归属', async () => {
 });
 it('生成按会员请求统计，站点重试逐次计数；站点删除后保留账单，结果不含身份、密钥和内容', async () => {
   await enable();
-  vi.mocked(transport.postProviderJson).mockResolvedValueOnce(stream('', 503));
+  vi.mocked(transport.postProviderJson).mockResolvedValueOnce(stream('', 429));
   await (await chat()).text();
   await cost();
   expect(

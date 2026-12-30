@@ -101,7 +101,7 @@ def evaluate_health(caddy_log, crdt_metrics, services, storage, thresholds=None)
         if level_p95 != 'ok':
             _add_alert(
                 alerts, level_p95, 'db_write_p95_high',
-                f'CRDT SQLite 写入 P95 延迟偏高：{p95_ms} ms',
+                f'Bun SQLite 写入 P95 延迟偏高：{p95_ms} ms',
                 value=p95_ms, threshold=cfg[f'db_write_p95_{level_p95}_ms'],
             )
 
@@ -112,7 +112,7 @@ def evaluate_health(caddy_log, crdt_metrics, services, storage, thresholds=None)
         if level_max != 'ok':
             _add_alert(
                 alerts, level_max, 'db_write_max_high',
-                f'CRDT SQLite 单次写入峰值延迟偏高：{max_ms} ms',
+                f'Bun SQLite 单次写入峰值延迟偏高：{max_ms} ms',
                 value=max_ms, threshold=cfg[f'db_write_max_{level_max}_ms'],
             )
 

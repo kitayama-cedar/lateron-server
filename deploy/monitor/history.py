@@ -10,6 +10,7 @@ _ROLLUP_MAX_FIELDS = (
     'dbWriteMaxMs',
     'sseActive',
     'sseRatio',
+    'syncSamples',
 )
 _ROLLUP_INT_FIELDS = {
     'ts',
@@ -105,6 +106,7 @@ def build_history_point(now, telemetry, services, storage, caddy_log, crdt_metri
         'http1m502': int(recent_1m.get('status502', 0)),
         'http1m5xx': int(recent_1m.get('status5xx', 0)),
         'sseActive': int(crdt_metrics.get('sseActive', 0)),
+        'syncSamples': int(crdt_metrics.get('samples', 0)),
         'sseMaxGlobal': int(crdt_metrics.get('sseMaxGlobal', 0)),
         'sseRatio': float(crdt_metrics.get('sseRatio', 0.0)),
         'dbWriteCount': int(crdt_metrics.get('dbWriteWindowCount', 0)),

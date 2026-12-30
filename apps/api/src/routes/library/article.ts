@@ -124,26 +124,25 @@ export function newer(
   return true;
 }
 
-export function editArticle(
-  article: StoredLibraryArticle,
-  op: Extract<LibraryOperation, { entry: string }>,
-) {
+export type ReadingState = Pick<StoredLibraryArticle, 'position' | 'times'> & {
+  entry: Pick<
+    StoredLibraryArticle['entry'],
+    'is_read' | 'is_starred' | 'is_archived'
+  >;
+};
+export type ReadingOperation = Extract<
+  LibraryOperation,
+  { type: 'position' | 'flag' }
+>;
+export function editReading(article: ReadingState, op: ReadingOperation) {
   const { times } = article;
   switch (op.type) {
-    case 'note':
-      if (newer(times, 'note', op.time))
-        article.note = {
-          entry_id: op.entry,
-          body: op.text,
-          edited_micros: op.time,
-        };
-      break;
     case 'flag':
-      if (newer(times, op.field, op.time))
-        article.entry[op.field] = op.value ? 1 : 0;
-      break;
+      if (!newer(times, op.field, op.time)) return false;
+      article.entry[op.field] = op.value ? 1 : 0;
+      return true;
     case 'position': {
-      if (!newer(times, 'position', op.time)) return;
+      if (!newer(times, 'position', op.time)) return false;
       const { block, text, fraction, progress } = op;
       article.position = {
         entry_id: op.entry,
@@ -160,8 +159,32 @@ export function editArticle(
         progress,
         updated_at: Math.floor(op.time / 1e6),
       };
-      break;
+      return true;
     }
+  }
+}
+
+export function editArticle(
+  article: StoredLibraryArticle,
+  op: Extract<LibraryOperation, { entry: string }>,
+) {
+  switch (op.type) {
+    case 'flag':
+    case 'position':
+      editReading(article, op);
+      break;
+    case 'note':
+      if (newer(article.times, 'note', op.time))
+        article.note = {
+          entry_id: op.entry,
+          body: op.text,
+          edited_micros: op.time,
+        };
+      break;
+    case 'sentencePut':
+    case 'sentenceDelete':
+      editSentence(article, op);
+      break;
     case 'qaPut':
     case 'qaDelete':
     case 'conversationDelete':
@@ -169,6 +192,37 @@ export function editArticle(
       break;
     default:
       if ('quote' in op) editMark(article, op);
+  }
+}
+
+function editSentence(
+  article: StoredLibraryArticle,
+  op: Extract<LibraryOperation, { type: 'sentencePut' | 'sentenceDelete' }>,
+) {
+  if (op.type === 'sentencePut') {
+    const url = URL.parse(op.sourceUrl);
+    if (
+      op.endMs <= op.startMs ||
+      url?.protocol !== 'https:' ||
+      url.username ||
+      url.password
+    )
+      throw new LibraryError('INVALID_REQUEST');
+  }
+  if (!newer(article.times, `sentence:${op.id}`, op.time)) return;
+  const sentences = article.sentences ?? [];
+  article.sentences = sentences.filter((sentence) => sentence.id !== op.id);
+  if (op.type === 'sentencePut') {
+    const { id, startMs, endMs, text, sourceUrl, translation, note } = op;
+    article.sentences.push({
+      id,
+      startMs,
+      endMs,
+      text,
+      sourceUrl,
+      translation,
+      note,
+    });
   }
 }
 

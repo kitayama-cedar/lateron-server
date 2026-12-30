@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   closeLibraryEvents,
+  libraryEventMetrics,
   libraryEvents,
   notifyLibrary,
 } from '../src/routes/library/events';
@@ -28,8 +29,28 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it('同一批心跳限制并发，排队取消后不再复核，其他连接逐一验证', async () => {
+  const gate = Promise.withResolvers<boolean>();
+  const verify = vi.fn(() => gate.promise);
+  const clients = Array.from({ length: 80 }, (_, i) =>
+    subscribe(`owner-${i}`, randomUUID(), verify),
+  );
+  await Promise.all(clients.map(({ reader }) => reader.read()));
+  await vi.advanceTimersByTimeAsync(25000);
+  expect(verify).toHaveBeenCalledTimes(4);
+  await clients.at(-1)?.reader.cancel();
+  gate.resolve(true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(verify).toHaveBeenCalledTimes(79);
+  expect(libraryEventMetrics().sseActive).toBe(79);
+});
+
 it('只发送 update 和心跳；每 25 秒复核，失效即结束', async () => {
   const client = subscribe();
+  expect(libraryEventMetrics()).toMatchObject({
+    sseActive: 1,
+    sseMaxGlobal: 512,
+  });
   expect(text((await client.reader.read()).value)).toBe(
     'event: update\ndata: 1\n\n',
   );
@@ -39,6 +60,7 @@ it('只发送 update 和心跳；每 25 秒复核，失效即结束', async () =
   client.verify.mockResolvedValue(false);
   await vi.advanceTimersByTimeAsync(25_000);
   expect(await client.reader.read()).toMatchObject({ done: true });
+  expect(libraryEventMetrics()).toMatchObject({ sseActive: 0 });
   expect(vi.getTimerCount()).toBe(0);
 });
 

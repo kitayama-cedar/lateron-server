@@ -69,7 +69,7 @@ test("AI 提示词：固定任务、完整发布与冲突时重新读取", async
     if (writes === 1) {
       expect(body).toEqual({
         revision: 0,
-        templates: tasks.map((task) => ({ task, template: `草稿 ${task}` })),
+        templates: tasks.map((task) => ({ task, template: expect.stringMatching(/\S/) })),
       })
       revision = 1
       templates = tasks.map((task) => ({ task, template: `远程 ${task}` }))
@@ -99,16 +99,15 @@ test("AI 提示词：固定任务、完整发布与冲突时重新读取", async
     exact: true,
   })
   const publish = page.getByRole("button", { name: "发布提示词" })
-  await expect(translation).toHaveValue("")
-  await translation.fill("只有一项")
+  await expect(translation).toHaveValue(/只输出译文/)
+  await expect(publish).toBeEnabled()
+  await translation.fill("")
   await publish.click()
   await expect(page.getByRole("alert")).toHaveText("七项模板均须填写非空内容。")
-  for (const task of tasks) {
-    await page.locator(`textarea[name="${task}"]`).fill(`草稿 ${task}`)
-  }
+  await page.getByRole("button", { name: "撤销修改" }).click()
   await publish.click()
   await expect(page.getByRole("alert")).toContainText("修订冲突")
-  await expect(translation).toHaveValue("草稿 translation")
+  await expect(translation).toHaveValue(/只输出译文/)
   await expect(publish).toBeDisabled()
   failReload = false
   await page.getByRole("button", { name: "重新读取" }).click()
@@ -482,6 +481,54 @@ test("AI 用量：切换月份、核对站点账单、显示每千点成本", as
   ).toBe(true)
 })
 
+test("AI 生成服务：配置冲突保留草稿，核对服务端修订后才能替换", async ({
+  page,
+}) => {
+  await login(page)
+  let config = {
+    revision: 1,
+    model: "initial",
+    enabled: false,
+    maxInput: 1000,
+    maxOutput: 500,
+    concurrency: 1,
+    providers: [],
+  }
+  const revisions: number[] = []
+  await page.route("**/api/v1/admin/ai-providers", (route) => {
+    if (route.request().method() === "PUT") {
+      const body = route.request().postDataJSON()
+      revisions.push(body.revision)
+      if (revisions.length === 1) {
+        config = { ...config, model: "remote", revision: 2 }
+        return route.fulfill({
+          status: 409,
+          json: {
+            error: { code: "AI_CONFIG_CONFLICT", message: "配置已更改" },
+          },
+        })
+      }
+      config = { ...body, revision: 3 }
+    }
+    return route.fulfill({ json: { data: config } })
+  })
+  await page.getByRole("link", { name: "AI 生成服务" }).click()
+  const model = page.getByLabel("统一模型")
+  await model.fill("local")
+  await page.getByRole("button", { name: "保存配置" }).click()
+  await page.getByRole("button", { name: "确认保存" }).click()
+  await expect(
+    page.getByRole("region", { name: "核对服务器配置" })
+  ).toContainText("remote")
+  await expect(model).toHaveValue("local")
+  expect(revisions).toEqual([1])
+  await page.getByRole("button", { name: "用草稿替换修订 2" }).click()
+  await page.getByRole("button", { name: "确认保存" }).click()
+  await expect(page.getByText("AI 生成配置已保存")).toBeVisible()
+  expect(revisions).toEqual([1, 2])
+  expect(config.model).toBe("local")
+})
+
 test("AI 生成服务：统一模型、固定费率、排序、密钥及停用", async ({ page }) => {
   await login(page)
   await page.getByRole("link", { name: "AI 生成服务" }).click()
@@ -600,8 +647,9 @@ test("官网配置：发布下载、价格与跳转链接，刷新后保留，�
   await page.getByLabel("macOS · Apple 芯片 文件大小").fill("46 MB")
   await page.getByRole("button", { name: "定价与支付" }).click()
   await page.getByLabel("Pro 价格").fill("¥52")
+  await page.getByLabel("Pro+ 价格").fill("¥88")
   await page.getByLabel("隐藏原价").check()
-  await page.getByLabel("早鸟标记").selectOption("false")
+  await page.getByLabel("Pro 早鸟标记").selectOption("false")
   await page.getByLabel("中包 推荐").selectOption("false")
   await page.getByLabel("中包 支付链接").fill("/pay/medium")
   await page.getByRole("checkbox", { name: "发布公告", exact: true }).check()
@@ -611,6 +659,7 @@ test("官网配置：发布下载、价格与跳转链接，刷新后保留，�
   expect(await (await request.get("/api/v1/pricing")).json()).toEqual({
     data: {
       pro: { price: "¥52", originalPrice: null, earlyBirdActive: false },
+      proPlus: { price: "¥88" },
       packs: { medium: { featured: false, checkoutUrl: "/pay/medium" } },
     },
   })
@@ -652,9 +701,11 @@ test("官网配置：发布下载、价格与跳转链接，刷新后保留，�
   await page.getByLabel("macOS · Apple 芯片 下载链接").fill("")
   await page.getByRole("button", { name: "定价与支付" }).click()
   await expect(page.getByLabel("隐藏原价")).toBeChecked()
+  await expect(page.getByLabel("Pro+ 价格")).toHaveValue("¥88")
+  await page.getByLabel("Pro+ 价格").fill("")
   await page.getByLabel("Pro 价格").fill("")
   await page.getByLabel("隐藏原价").uncheck()
-  await page.getByLabel("早鸟标记").selectOption("")
+  await page.getByLabel("Pro 早鸟标记").selectOption("")
   await page.getByLabel("中包 推荐").selectOption("")
   await page.getByLabel("中包 支付链接").fill("")
   await page.getByRole("checkbox", { name: "发布公告", exact: true }).uncheck()

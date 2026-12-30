@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { LibsqlError } from '@libsql/client';
 import { DrizzleQueryError } from 'drizzle-orm';
 import PQueue from 'p-queue';
+import { durationWindow } from '../../libs/metrics';
 import {
   openSqliteDatabase,
   openSqliteReadDatabase,
@@ -92,6 +93,33 @@ export async function openSqliteStore(
   let waitUs = 0;
   let rejected = 0;
   const metrics = () => ({ pending: waiting.size, started, waitUs, rejected });
+  const writes = durationWindow(),
+    reads = durationWindow(),
+    writeWait = durationWindow(),
+    readWait = durationWindow();
+  let readRejected = 0,
+    writeTimeout = 0,
+    readTimeout = 0;
+  function takeWindow() {
+    const w = writes.take(),
+      r = reads.take();
+    return {
+      dbWriteWindowCount: w.count,
+      dbWriteWindowSlowCount: w.slow,
+      dbWriteWindowP95Us: w.p95,
+      dbWriteWindowMaxUs: w.max,
+      dbReadWindowCount: r.count,
+      dbReadWindowP95Us: r.p95,
+      dbWriteWaitP95Us: writeWait.take().p95,
+      dbReadWaitP95Us: readWait.take().p95,
+      readPending: readQueue.size,
+      writePending: queue.size,
+      readRejected,
+      writeRejected: rejected - readRejected,
+      readTimeout,
+      writeTimeout,
+    };
+  }
   let state: 'open' | 'closing' | 'closed' | 'failed' = 'open';
   let closing: Promise<void> | undefined;
 
@@ -110,8 +138,11 @@ export async function openSqliteStore(
       } catch {}
     }
   }
-  function retire() {
-    retireReads();
+  function retire(
+    failure:
+      | 'SQLITE_UNAVAILABLE'
+      | 'SQLITE_TRANSACTION_FAILED' = 'SQLITE_UNAVAILABLE',
+  ) {
     try {
       connection?.close();
       connection = undefined;
@@ -119,7 +150,7 @@ export async function openSqliteStore(
       // 关闭未确认成功时保留引用供 close 收尾，禁止开启另一个写连接。
       state = 'failed';
       cancelWaiting('SQLITE_UNAVAILABLE');
-      throw new SqliteStoreError('SQLITE_UNAVAILABLE');
+      throw new SqliteStoreError(failure);
     }
   }
 
@@ -150,7 +181,8 @@ export async function openSqliteStore(
           error instanceof DrizzleQueryError;
         if (isDatabaseError) {
           // 底层驱动、BEGIN/COMMIT 或 ROLLBACK 失败时丢弃连接，避免后续复用脏连接。
-          retire();
+          // 当前事务可能已开始提交。即便关闭连接失败，也不能引导客户端直接重试。
+          retire('SQLITE_TRANSACTION_FAILED');
           throw new SqliteStoreError('SQLITE_TRANSACTION_FAILED');
         }
         // 业务异常已由 Drizzle 正常 ROLLBACK 结束事务，直接复用现有连接避免高频重开与 PRAGMA 开销。
@@ -203,10 +235,22 @@ export async function openSqliteStore(
             throw new SqliteStoreError('SQLITE_WAIT_TIMEOUT');
           started++;
           waitUs += Math.round((now - enqueued) * 1000);
-          return run(work);
+          writeWait.record(enqueued);
+          try {
+            return await run(work);
+          } finally {
+            writes.record(now);
+          }
         },
         { signal: controller.signal },
       );
+    } catch (error) {
+      if (
+        error instanceof SqliteStoreError &&
+        error.code === 'SQLITE_WAIT_TIMEOUT'
+      )
+        writeTimeout++;
+      throw error;
     } finally {
       stopWaiting();
     }
@@ -224,6 +268,7 @@ export async function openSqliteStore(
       );
     if (input.signal?.aborted) throw new SqliteStoreError('SQLITE_CANCELLED');
     if (readQueue.size >= maxPending) {
+      readRejected++;
       rejected++;
       throw new SqliteStoreError('SQLITE_QUEUE_FULL');
     }
@@ -250,10 +295,12 @@ export async function openSqliteStore(
           const now = performance.now();
           if (now >= deadline)
             throw new SqliteStoreError('SQLITE_WAIT_TIMEOUT');
+          readWait.record(enqueued);
           const current = await borrowRead();
           let failed = false;
+          const scope = { active: true };
           try {
-            return await work(current.db);
+            return await context.run(scope, () => work(current.db));
           } catch (error) {
             if (
               error instanceof LibsqlError ||
@@ -265,11 +312,20 @@ export async function openSqliteStore(
             }
             throw error;
           } finally {
+            scope.active = false;
+            reads.record(now);
             if (!failed) releaseRead(current);
           }
         },
         { signal: controller.signal },
       );
+    } catch (error) {
+      if (
+        error instanceof SqliteStoreError &&
+        error.code === 'SQLITE_WAIT_TIMEOUT'
+      )
+        readTimeout++;
+      throw error;
     } finally {
       stopWaiting();
     }
@@ -284,6 +340,7 @@ export async function openSqliteStore(
     closing = (async () => {
       await Promise.all([queue.onIdle(), readQueue.onIdle()]);
       try {
+        retireReads();
         retire();
         state = 'closed';
       } finally {
@@ -292,5 +349,5 @@ export async function openSqliteStore(
     })();
     return closing;
   }
-  return { transaction, read, close, metrics };
+  return { transaction, read, close, metrics, takeWindow };
 }

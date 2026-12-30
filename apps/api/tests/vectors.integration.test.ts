@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { initializeSqliteDatabase } from '../src/db/sqlite/migrate';
@@ -163,13 +163,44 @@ it('仅超管可编辑，密钥加密、原址留空复用、换址须重填，�
     expect((await call(config, 'PUT', edit)).status).toBe(422);
   }
 });
+it('超过 500 篇时按文档索引，其他文章变化不中断任务或误删已有索引', async () => {
+  await configure();
+  await library(
+    'root',
+    'one',
+    ...Array.from({ length: 600 }, (_, i) => article(`p${i}`, `内容${i}`)),
+  );
+  expect((await index('p599')).status).toBe(200);
+  vi.mocked(transport.postEmbeddings).mockImplementationOnce(async () => {
+    await store.transaction((tx) =>
+      tx
+        .update(t.libraryState)
+        .set({ version: 'two' })
+        .where(eq(t.libraryState.owner, 'root')),
+    );
+    return response;
+  });
+  expect((await index('p0')).status).toBe(200);
+  expect((await index('missing')).status).toBe(404);
+  expect(await storedIndex()).toHaveLength(2);
+  expect(await (await search('内容')).json()).toMatchObject({
+    data: {
+      evidence: expect.arrayContaining([
+        expect.objectContaining({ articleId: 'p599' }),
+      ]),
+    },
+  });
+});
+
 it('只索引本人 SQLite 正文，主站失败切换，增量重试不重复收费', async () => {
   await configure();
   const sample = article('doc', '甲 乙 😀');
   await library('root', 'v1', sample);
   const send = vi
     .mocked(transport.postEmbeddings)
-    .mockRejectedValueOnce(new Error(secret));
+    .mockRejectedValueOnce(
+      new transport.VectorUpstreamError(false, 'HTTP 429'),
+    );
   expect((await call(path, 'POST', { input: '客户端文本' })).status).toBe(404);
   expect(
     (
@@ -284,10 +315,11 @@ it('拒绝无权限、超余额、缺失正文和上游异常；失败释放共�
   expect((await index('doc')).status).toBe(503);
   expect(await walletRequests()).toHaveLength(0);
   await library('root', 'v1', article('doc', '测试'));
-  vi.mocked(transport.postEmbeddings)
-    .mockResolvedValueOnce({ data: [{ index: 0, embedding: vector(0, 512) }] })
-    .mockRejectedValueOnce(new Error(secret));
+  vi.mocked(transport.postEmbeddings).mockResolvedValueOnce({
+    data: [{ index: 0, embedding: vector(0, 512) }],
+  });
   const result = await index('doc');
+  expect(transport.postEmbeddings).toHaveBeenCalledTimes(1);
   expect(result.status).toBe(503);
   expect(await result.text()).not.toContain(secret);
   expect(await walletRequests()).toMatchObject([
@@ -296,6 +328,26 @@ it('拒绝无权限、超余额、缺失正文和上游异常；失败释放共�
   expect(await storedIndex()).toHaveLength(0);
 });
 
+it('向量用量写入失败单独告警，上游成功结果仍只结算一次', async () => {
+  await configure();
+  await library('root', 'v1', article('doc', '测试正文'));
+  await store.transaction((tx) =>
+    tx.run(sql`
+    CREATE TRIGGER reject_usage BEFORE INSERT ON vector_provider_usage
+    BEGIN SELECT RAISE(ABORT, 'usage write failed'); END
+  `),
+  );
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  expect((await index('doc')).status).toBe(200);
+  expect((await index('doc')).status).toBe(200);
+  expect(transport.postEmbeddings).toHaveBeenCalledTimes(1);
+  expect(await walletRequests()).toMatchObject([{ state: 'settled' }]);
+  expect(log).toHaveBeenCalledWith(
+    '向量站点用量写入失败，请核对供应商账单。',
+    expect.stringMatching(/^\d{4}-\d{2}$/),
+    draft.providers[0]?.id,
+  );
+});
 it('SQLite 文章 JSON 损坏、字段不匹配或旧正文键不能成为有效证据', async () => {
   await configure();
   const sample = article('doc', '有效正文');

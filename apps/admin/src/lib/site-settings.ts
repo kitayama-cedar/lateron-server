@@ -93,6 +93,14 @@ export function readDraft(
     },
     pricing: {
       free: overrides({ price: text("free.price") }),
+      proPlus: overrides({
+        price: text("proPlus.price"),
+        originalPrice: data.has("hidePlusOriginal")
+          ? null
+          : text("proPlus.originalPrice"),
+        earlyBirdActive: flag("proPlus.earlyBirdActive"),
+        checkoutUrl: text("proPlus.checkoutUrl"),
+      }),
       pro: overrides({
         price: text("pro.price"),
         originalPrice: data.has("hideOriginal")

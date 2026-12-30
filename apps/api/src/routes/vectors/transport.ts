@@ -39,15 +39,15 @@ export async function postEmbeddings(
       res.statusCode === 403
     )
       throw new VectorUpstreamError(true, '站点密钥或额度异常。');
-    if (res.statusCode !== 200)
-      throw new VectorUpstreamError(false, '站点响应失败。');
+    if ([404, 405, 429].includes(res.statusCode ?? 0))
+      throw new VectorUpstreamError(false, '站点拒绝请求。');
+    if (res.statusCode !== 200) throw new VectorError('VECTOR_UNAVAILABLE');
     onAccepted?.();
     const buffers: Buffer[] = [];
     let size = 0;
     for await (const chunk of res) {
       size += chunk.length;
-      if (size > 4 * 1024 * 1024)
-        throw new VectorUpstreamError(false, '站点响应过大。');
+      if (size > 4 * 1024 * 1024) throw new VectorError('VECTOR_UNAVAILABLE');
       buffers.push(chunk);
     }
     return JSON.parse(Buffer.concat(buffers).toString('utf8'));

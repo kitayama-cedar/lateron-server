@@ -51,20 +51,22 @@ const pack = z
     checkoutUrl: link.nullish(),
   })
   .optional();
+const plan = z
+  .strictObject({
+    price,
+    originalPrice: label()
+      .nullish()
+      .describe(
+        '省略时不覆盖客户端展示，null 隐藏原价；不代表已确认商业条款。',
+      ),
+    earlyBirdActive: z.boolean().optional(),
+    checkoutUrl: link.nullish(),
+  })
+  .optional();
 export const pricingModel = z.strictObject({
   free: z.strictObject({ price }).optional(),
-  pro: z
-    .strictObject({
-      price,
-      originalPrice: label()
-        .nullish()
-        .describe(
-          '省略时不覆盖客户端展示，null 隐藏原价；不代表已确认商业条款。',
-        ),
-      earlyBirdActive: z.boolean().optional(),
-      checkoutUrl: link.nullish(),
-    })
-    .optional(),
+  pro: plan,
+  proPlus: plan,
   packs: z.strictObject({ small: pack, medium: pack, large: pack }).optional(),
 });
 

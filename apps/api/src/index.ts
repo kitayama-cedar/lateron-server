@@ -1,8 +1,13 @@
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { createApp } from './app';
 import { authHandler } from './auth/config';
 import { closeDatabase, db, openDatabase } from './db/sqlite/runtime';
+import { takeMetrics } from './libs/metrics';
 import { StorageMaintenance } from './maintenance/storage';
-import { closeLibraryEvents } from './routes/library/events';
+import {
+  closeLibraryEvents,
+  libraryEventMetrics,
+} from './routes/library/events';
 
 const port = Number(process.env.API_PORT ?? 8787);
 const hostname = process.env.API_HOST ?? '127.0.0.1';
@@ -12,18 +17,26 @@ if (!Number.isInteger(port) || port < 1 || port > 65535)
 const maintenance = new StorageMaintenance(db);
 try {
   const database = await openDatabase();
+  const lag = monitorEventLoopDelay({ resolution: 20 });
+  lag.enable();
   const metrics = setInterval(() => {
     console.info(
       JSON.stringify({
         event: 'sqlite_metrics',
         rssBytes: process.memoryUsage.rss(),
         ...database.metrics(),
+        ...database.takeWindow(),
+        ...libraryEventMetrics(),
+        ...takeMetrics(),
+        eventLoopP95Us: Math.round(lag.percentile(95) / 1000),
       }),
     );
+    lag.reset();
   }, 60000).unref();
   const app = createApp(authHandler)
     .onStop(async () => {
       clearInterval(metrics);
+      lag.disable();
       closeLibraryEvents();
       await maintenance.stop();
       await closeDatabase();

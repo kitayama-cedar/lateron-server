@@ -216,6 +216,11 @@ describe('官网发布配置', () => {
     },
     pricing: {
       free: { price: '¥0' },
+      proPlus: {
+        price: '测试报价',
+        checkoutUrl: '/pay/pro-plus',
+        earlyBirdActive: false,
+      },
       pro: {
         price: '¥48',
         earlyBirdActive: false,
@@ -304,6 +309,7 @@ describe('官网发布配置', () => {
       { pricing: { packs: { small: { featured: 'false' } } } },
       { pricing: { packs: { xl: {} } } },
       { pricing: { free: { price: '  ' } } },
+      { pricing: { proPlus: { checkoutUrl: '//example.test' } } },
       {
         notice: {
           ...settings.notice,

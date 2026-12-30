@@ -185,7 +185,9 @@ function Summary({
     [
       "向量已录入成本",
       vectorProviders.length === vectorMissing ? "—" : money(vectorCost),
-      `共 ${vectorProviders.length} 个站点 · ${vectorMissing} 个待核账`,
+      vectorReport
+        ? `共 ${vectorProviders.length} 个站点 · ${vectorMissing} 个待核账`
+        : "向量用量尚未取得",
     ],
     [
       "向量每千点成本",
@@ -284,7 +286,11 @@ export function AiUsagePage() {
       )}
       {data && (
         <>
-          <Summary report={data} vectorReport={vectorData} wallet={walletData} />
+          <Summary
+            report={data}
+            vectorReport={vectorData}
+            wallet={walletData}
+          />
           <section className="data-panel mb-5">
             <div className="panel-heading flex-wrap">
               <h2>中转站核账</h2>

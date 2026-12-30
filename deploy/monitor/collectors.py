@@ -87,8 +87,12 @@ def read_caddy_log_window(log_path, window_seconds, now=None, max_bytes=MAX_LOG_
     return result
 
 
-def parse_crdt_metrics_lines(lines):
-    """解析 journalctl 输出中的 crdt_metrics JSON 行并聚合窗口统计。"""
+def parse_bun_metrics_lines(lines):
+    return parse_crdt_metrics_lines(lines, event='sqlite_metrics')
+
+
+def parse_crdt_metrics_lines(lines, event='crdt_metrics'):
+    """按服务类型隔离采样，旧日志不能代替 Bun 的测量值。"""
     samples = []
     for raw in lines:
         text = raw.strip()
@@ -101,8 +105,29 @@ def parse_crdt_metrics_lines(lines):
             payload = json.loads(text[start:])
         except ValueError:
             continue
-        if isinstance(payload, dict) and payload.get('event') == 'crdt_metrics':
-            samples.append(payload)
+        if not isinstance(payload, dict) or payload.get('event') != event:
+            continue
+        sample = {k: v for k, v in payload.items() if type(v) is int and v >= 0}
+        if event == 'sqlite_metrics':
+            if any(k not in sample for k in ('sseActive', 'sseMaxGlobal', 'dbWriteWindowCount', 'dbWriteWindowP95Us')):
+                continue
+            closed = payload.get('sseClosed')
+            if isinstance(closed, dict):
+                for reason in ('client', 'lease', 'slow', 'verify', 'shutdown'):
+                    count = closed.get(reason)
+                    if type(count) is int and count >= 0:
+                        sample['closed_' + reason] = count
+            latency = payload.get('latencyUs')
+            if isinstance(latency, dict):
+                for name in ('http', 'maintenance', 'aiFirstText', 'aiTask', 'vectorIndex', 'vectorQuery'):
+                    window = latency.get(name)
+                    if not isinstance(window, dict):
+                        continue
+                    for key in ('count', 'p50', 'p95', 'p99', 'max'):
+                        value = window.get(key)
+                        if type(value) is int and value >= 0:
+                            sample[name + '_' + key] = value
+        samples.append(sample)
 
     if not samples:
         return {'samples': 0}
@@ -151,21 +176,42 @@ def parse_crdt_metrics_lines(lines):
         'dbWriteWindowP95Ms': round(window_p95_us / 1000.0, 2),
         'dbWriteWindowMaxMs': round(window_max_us / 1000.0, 2),
         'rssBytes': int(latest.get('rssBytes', 0)),
+        **{k: latest[k] for k in ('http5xx', 'http4xx', 'syncPages', 'syncFull', 'uploadedBytes',
+                                  'downloadedBytes', 'bodiesScanned', 'bodiesDeleted', 'settlementErrors',
+                                  'aiFailed', 'providerFailures', 'vectorChunks') if k in latest},
+        **{name + '_' + key: latest[name + '_' + key]
+           for name in ('http', 'maintenance', 'aiFirstText', 'aiTask', 'vectorIndex', 'vectorQuery')
+           for key in ('count', 'p50', 'p95', 'p99', 'max') if name + '_' + key in latest},
+        **{'closed_' + reason: latest['closed_' + reason] for reason in
+           ('client', 'lease', 'slow', 'verify', 'shutdown') if 'closed_' + reason in latest},
+        **{k: latest[k] for k in ('dbReadWindowP95Us', 'dbReadWaitP95Us', 'dbWriteWaitP95Us',
+                                  'readRejected', 'writeRejected', 'readTimeout', 'writeTimeout',
+                                  'readPending', 'writePending', 'eventLoopP95Us') if k in latest},
     }
 
 
+def read_bun_metrics_journal(unit, window_seconds):
+    return _read_metrics_journal(unit, window_seconds, 'sqlite_metrics')
+
+
 def read_crdt_metrics_journal(unit, window_seconds):
+    return _read_metrics_journal(unit, window_seconds, 'crdt_metrics')
+
+
+def _read_metrics_journal(unit, window_seconds, event):
     cmd = [
         'journalctl', '-u', unit,
         '--since', f'-{int(window_seconds)}s',
-        '-g', 'crdt_metrics',
+        '-g', event,
         '-o', 'cat', '--no-pager',
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return {'samples': 0, 'journalError': True}
-    return parse_crdt_metrics_lines(proc.stdout.splitlines())
+    if proc.returncode:
+        return {'samples': 0, 'journalError': True}
+    return parse_crdt_metrics_lines(proc.stdout.splitlines(), event)
 
 
 def read_proc_rss_bytes(pid):

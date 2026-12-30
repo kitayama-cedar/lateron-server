@@ -3,7 +3,7 @@
 
 覆盖维度：
 1. Caddy 结构化 JSON 访问日志中的 429 / 502 / 5xx 统计（近 N 分钟窗口）
-2. Bun / API 与 Caddy 的进程资源和系统计数（新 SSE／写延迟指标尚未接入）
+2. Bun / API 与 Caddy 的进程资源、SSE 和 SQLite 延迟
 3. Caddy / API 服务运行状态及 Caddy RSS 内存告警（600 / 850 MiB）
 4. 数据盘使用率（75% / 85%）与 SQLite 主库 / -wal 体积监控
 """
@@ -28,6 +28,7 @@ from monitor.collectors import (  # noqa: E402
     inspect_storage,
     inspect_unit,
     parse_crdt_metrics_lines,
+    parse_bun_metrics_lines,
     parse_proc_diskstats,
     parse_proc_meminfo,
     parse_proc_net_dev,
@@ -35,6 +36,7 @@ from monitor.collectors import (  # noqa: E402
     parse_proc_stat_cpu,
     read_caddy_log_window,
     read_crdt_metrics_journal,
+    read_bun_metrics_journal,
     read_proc_details,
     read_proc_rss_bytes,
     read_system_fd_info,
@@ -113,7 +115,7 @@ def main():
     now = time.time()
     caddy_log = read_caddy_log_window(args.caddy_log, args.window_seconds, now=now)
     # 不再读取已退役 Dart unit 的指标；缺少新同步指标不是零负载测量。
-    crdt_metrics = {'samples': 0}
+    crdt_metrics = read_bun_metrics_journal('lateron.service', args.window_seconds)
     services = {
         unit: inspect_unit(unit)
         for unit in ('caddy.service', 'lateron.service')

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { and, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, sql } from 'drizzle-orm';
 import { RateLimiterMemory } from 'rate-limiter-flexible';
 import { AccessRejected } from '../../auth/management-policy';
 import type { SqliteExecutor, SqliteTransaction } from '../../db/sqlite/client';
@@ -10,6 +10,7 @@ import {
   vectorProvider,
 } from '../../db/sqlite/schema';
 import { countAiCharacters } from '../../libs/ai-character-units';
+import { counts, durations } from '../../libs/metrics';
 import { withAiOwner } from '../ai-wallet/owner';
 import {
   finishWalletRequestInTransaction,
@@ -18,14 +19,17 @@ import {
   walletConfig,
   walletEligibility,
 } from '../ai-wallet/service';
+import { withSyncReader } from '../library/access';
 import { LibraryError } from '../library/errors';
 import {
   type ArticleSource,
-  isArticleSnapshotCurrent,
   readArticleBodies,
   readArticleSnapshot,
+  sourcesCurrent,
+  sourcesInSnapshot,
 } from '../library/read';
 import { consumeMembershipLimit } from '../memberships/access';
+import { chunksFor, takeCodePoints } from './chunks';
 import {
   dimensions,
   maxEvidenceItems,
@@ -35,9 +39,9 @@ import {
 } from './model';
 import { embed } from './providers';
 
+export { chunksFor } from './chunks';
+
 const indexVersion = 2;
-const chunkSize = 1500;
-const chunkOverlap = 200;
 const embedBatch = 12;
 const embedConcurrency = 3;
 export const libraryEvidenceBudget = 6000;
@@ -90,202 +94,6 @@ function sourceFingerprint(source: ArticleSource) {
       ]),
     )
     .digest('hex');
-}
-
-function codePointLength(text: string): number {
-  let count = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) i++;
-    }
-    count++;
-  }
-  return count;
-}
-
-function takeCodePoints(text: string, limit: number) {
-  if (limit <= 0) return { text: '', count: 0 };
-  let count = 0;
-  let i = 0;
-  while (i < text.length && count < limit) {
-    const code = text.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) i++;
-    }
-    i++;
-    count++;
-  }
-  return { text: text.slice(0, i), count };
-}
-
-function tailCodePoints(text: string, max: number): string {
-  if (max <= 0 || !text) return '';
-  let count = 0;
-  let i = text.length;
-  while (i > 0 && count < max) {
-    i--;
-    const code = text.charCodeAt(i);
-    if (code >= 0xdc00 && code <= 0xdfff && i > 0) {
-      const prev = text.charCodeAt(i - 1);
-      if (prev >= 0xd800 && prev <= 0xdbff) i--;
-    }
-    count++;
-  }
-  let tail = text.slice(i);
-  // 尽量在重叠区前 40% 内对齐到段落/句末/空白边界，避免从半词或半句开始。
-  const snapLimit = Math.floor(tail.length * 0.4);
-  const boundary = tail
-    .slice(0, snapLimit)
-    .search(/(?:[。！？!?\n]|(?:\.\s))\s*/u);
-  if (boundary >= 0) {
-    const match = tail
-      .slice(boundary)
-      .match(/^(?:[。！？!?\n]|(?:\.\s))\s*/u)?.[0];
-    if (match && boundary + match.length < tail.length)
-      tail = tail.slice(boundary + match.length);
-  }
-  return tail.trim();
-}
-
-function splitMarkdownBlocks(body: string): string[] {
-  const lines = body.replace(/\r\n?/g, '\n').split('\n');
-  const blocks: string[] = [];
-  let buffer: string[] = [];
-  let inFence = false;
-  const flush = () => {
-    const text = buffer.join('\n').trim();
-    if (text) blocks.push(text);
-    buffer = [];
-  };
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (/^```|^~~~/.test(trimmed)) {
-      if (!inFence && buffer.length) flush();
-      inFence = !inFence;
-      buffer.push(line);
-      if (!inFence) flush();
-      continue;
-    }
-    if (inFence) {
-      buffer.push(line);
-      continue;
-    }
-    if (!trimmed) {
-      flush();
-      continue;
-    }
-    if (/^#{1,6}\s+/.test(trimmed)) {
-      flush();
-      blocks.push(trimmed);
-      continue;
-    }
-    buffer.push(line);
-  }
-  flush();
-  return blocks;
-}
-
-function splitOversizedBlock(block: string, maxLen: number): string[] {
-  if (codePointLength(block) <= maxLen) return [block];
-  // 先按句子边界切分，再按字符边界兜底，始终不拆分代理对。
-  const sentences = block
-    .split(/(?<=[。！？!?]|\.\s+|\n)/u)
-    .map((part) => part.trim())
-    .filter(Boolean);
-  const parts: string[] = [];
-  let current = '';
-  let currentLen = 0;
-  const pushCurrent = () => {
-    const trimmed = current.trim();
-    if (trimmed) parts.push(trimmed);
-    current = '';
-    currentLen = 0;
-  };
-  for (const sentence of sentences) {
-    const len = codePointLength(sentence);
-    if (len > maxLen) {
-      pushCurrent();
-      let rest = sentence;
-      while (rest.length > 0) {
-        const slice = takeCodePoints(rest, maxLen);
-        const trimmed = slice.text.trim();
-        if (trimmed) parts.push(trimmed);
-        rest = rest.slice(slice.text.length);
-      }
-      continue;
-    }
-    const joiner = current ? (/\s$/.test(current) ? '' : ' ') : '';
-    if (current && currentLen + joiner.length + len > maxLen) {
-      pushCurrent();
-    }
-    currentLen = (current ? currentLen + joiner.length : 0) + len;
-    current = current ? `${current}${joiner}${sentence}` : sentence;
-  }
-  pushCurrent();
-  return parts;
-}
-
-export function chunksFor(body: string) {
-  const rawBlocks = splitMarkdownBlocks(body);
-  if (!rawBlocks.length) return [];
-  // 将 Markdown 标题尽量与其紧邻的下一段合并，避免孤立标题成为独立分块。
-  const blocks: string[] = [];
-  for (let i = 0; i < rawBlocks.length; i++) {
-    const current = rawBlocks[i] ?? '';
-    const next = rawBlocks[i + 1];
-    if (
-      /^#{1,6}\s+/.test(current) &&
-      next &&
-      !/^#{1,6}\s+/.test(next) &&
-      codePointLength(current) + 2 + codePointLength(next) <= chunkSize
-    ) {
-      blocks.push(`${current}\n\n${next}`);
-      i++;
-    } else {
-      blocks.push(current);
-    }
-  }
-  const units = blocks.flatMap((block) =>
-    splitOversizedBlock(block, chunkSize),
-  );
-  const coreChunks: string[] = [];
-  let current = '';
-  let currentLen = 0;
-  for (const unit of units) {
-    const unitLen = codePointLength(unit);
-    if (current && currentLen + 2 + unitLen > chunkSize) {
-      coreChunks.push(current.trim());
-      current = unit;
-      currentLen = unitLen;
-    } else {
-      currentLen = (current ? currentLen + 2 : 0) + unitLen;
-      current = current ? `${current}\n\n${unit}` : unit;
-    }
-  }
-  if (current.trim()) coreChunks.push(current.trim());
-
-  const chunks: { id: string; text: string }[] = [];
-  for (let i = 0; i < coreChunks.length; i++) {
-    const core = coreChunks[i] ?? '';
-    if (!core) continue;
-    let text = core;
-    if (i > 0 && chunkOverlap > 0) {
-      const prev = coreChunks[i - 1] ?? '';
-      const budget = Math.min(
-        chunkOverlap,
-        Math.max(0, chunkSize - codePointLength(core) - 1),
-      );
-      const overlap = budget > 0 ? tailCodePoints(prev, budget) : '';
-      if (overlap && !core.startsWith(overlap)) {
-        text = `${overlap}\n${core}`;
-      }
-    }
-    chunks.push({ id: `chunk-${chunks.length + 1}`, text });
-  }
-  return chunks;
 }
 
 function embeddingInput(title: string, chunkText: string) {
@@ -351,17 +159,11 @@ async function readLibraryForVectorOperation<T>(work: () => Promise<T>) {
   }
 }
 async function assertCurrent(
-  authorization: string,
-  version: string,
-  signal: AbortSignal,
+  tx: SqliteTransaction,
+  owner: string,
+  sources: ArticleSource[],
 ) {
-  if (
-    !(await readLibraryForVectorOperation(() =>
-      isArticleSnapshotCurrent(authorization, version, {
-        signal,
-      }),
-    ))
-  )
+  if (!(await sourcesCurrent(tx, owner, sources)))
     throw new VectorError('VECTOR_SOURCE_CHANGED');
 }
 async function providers(executor: SqliteExecutor) {
@@ -437,18 +239,20 @@ function finish(
   );
 }
 
-async function pruneDeleted(
-  tx: SqliteTransaction,
-  userId: string,
-  articles: readonly ArticleSource[],
-) {
-  const live = articles.map(({ id }) => id);
+async function pruneDeleted(tx: SqliteTransaction, userId: string) {
+  // 永远用提交时的账号库判断存活，单篇查询和分页候选都不是完整清单。
+  const stale = await tx.all<{
+    id: string;
+  }>(sql`select i.document_id id from ai_vector_index i where i.user_id=${userId}
+    and not exists(select 1 from browser_article a where a.owner_id=i.user_id and a.id=i.document_id and a.data is not null) limit 16`);
+  if (!stale.length) return;
+  const ids = stale.map((row) => row.id);
   await tx
     .delete(vectorDocument)
     .where(
       and(
         eq(vectorDocument.userId, userId),
-        live.length ? notInArray(vectorDocument.documentId, live) : undefined,
+        inArray(vectorDocument.documentId, ids),
       ),
     );
   await tx
@@ -456,7 +260,7 @@ async function pruneDeleted(
     .where(
       and(
         eq(aiVectorIndex.userId, userId),
-        live.length ? notInArray(aiVectorIndex.documentId, live) : undefined,
+        inArray(aiVectorIndex.documentId, ids),
       ),
     );
 }
@@ -470,19 +274,19 @@ export async function indexLibraryArticle(
   const userId = await authorizedOwner(authorization, signal);
   if (!acquireDocLock(userId, articleId))
     throw new VectorError('VECTOR_DOCUMENT_BUSY');
+  const start = performance.now();
   const key = `vector:index:${randomUUID()}`;
   let reserved = false;
   let acceptedUnits = 0;
   try {
     const snapshot = await readLibraryForVectorOperation(() =>
-      readArticleSnapshot(authorization, { signal }),
+      readArticleSnapshot(authorization, { signal, articleId }),
     );
     const source = snapshot.articles.find(({ id }) => id === articleId);
     if (!source) {
-      await assertCurrent(authorization, snapshot.version, signal);
       await withVerifiedOwner(authorization, userId, signal, async (tx) => {
         if ((userUpdatingCount.get(userId) ?? 0) === 1)
-          await pruneDeleted(tx, userId, snapshot.articles);
+          await pruneDeleted(tx, userId);
       });
       throw new VectorError('VECTOR_ARTICLE_NOT_FOUND');
     }
@@ -496,6 +300,7 @@ export async function indexLibraryArticle(
           .select()
           .from(aiVectorIndex)
           .where(indexScope(userId, articleId));
+        await assertCurrent(tx, userId, [source]);
         return row?.state === 'ready' &&
           row.indexVersion === indexVersion &&
           row.sourceVersion === fingerprint
@@ -505,11 +310,6 @@ export async function indexLibraryArticle(
     );
     const result = { model: modelName, dimensions };
     if (current) {
-      await assertCurrent(authorization, snapshot.version, signal);
-      await withVerifiedOwner(authorization, userId, signal, async (tx) => {
-        if ((userUpdatingCount.get(userId) ?? 0) === 1)
-          await pruneDeleted(tx, userId, snapshot.articles);
-      });
       return { ...result, indexed: current.chunkCount, chargedUnits: 0 };
     }
     const bodies = await readLibraryForVectorOperation(() =>
@@ -527,13 +327,13 @@ export async function indexLibraryArticle(
       0,
     );
     if (chargedUnits) {
-      await assertCurrent(authorization, snapshot.version, signal);
       const available = await withVerifiedOwner(
         authorization,
         userId,
         signal,
         async (tx) => {
           const rows = await providers(tx);
+          await assertCurrent(tx, userId, [source]);
           await reserve(tx, userId, key, chargedUnits, 'embedding_index');
           return rows;
         },
@@ -594,10 +394,8 @@ export async function indexLibraryArticle(
       if (failed) throw failed.reason;
       active(signal);
     }
-    await assertCurrent(authorization, snapshot.version, signal);
     await withVerifiedOwner(authorization, userId, signal, async (tx) => {
-      if ((userUpdatingCount.get(userId) ?? 0) === 1)
-        await pruneDeleted(tx, userId, snapshot.articles);
+      await assertCurrent(tx, userId, [source]);
       await tx.delete(vectorDocument).where(documentScope(userId, articleId));
       for (let i = 0; i < chunks.length; i += embedBatch) {
         await tx.insert(vectorDocument).values(
@@ -625,6 +423,7 @@ export async function indexLibraryArticle(
       if (reserved) await finish(tx, userId, key, 'settle');
     });
     reserved = false;
+    counts.vectorChunks += chunks.length;
     return { ...result, indexed: chunks.length, chargedUnits };
   } finally {
     try {
@@ -639,10 +438,13 @@ export async function indexLibraryArticle(
               ? finish(tx, userId, key, 'settle', acceptedUnits)
               : finish(tx, userId, key, 'release'),
           )
-          .catch(() => {});
+          .catch(() => {
+            counts.settlementErrors++;
+          });
       }
     } finally {
       releaseDocLock(userId, articleId);
+      durations.vectorIndex.record(start);
     }
   }
 }
@@ -675,6 +477,7 @@ type SearchInput = {
   billing?: 'retrieval' | 'generation';
   verifiedUserId?: string;
   onQueryAccepted?: () => void;
+  onSources?: (sources: ArticleSource[]) => void;
 };
 
 /** generation 仅供已预留生成用量的服务端调用，检索不得重复扣同一次 query。 */
@@ -684,6 +487,7 @@ export async function retrieveLibraryEvidence(
   client?: AbortSignal,
 ): Promise<{ evidence: Evidence[]; chargedUnits: number }> {
   const maxItems = input.limit ?? maxEvidenceItems;
+  const start = performance.now();
   if (
     !queryText.safeParse(input.query).success ||
     !Number.isInteger(maxItems) ||
@@ -694,66 +498,72 @@ export async function retrieveLibraryEvidence(
   const signal = requestSignal(client);
   const userId =
     input.verifiedUserId ?? (await authorizedOwner(authorization, signal));
-  const snapshot = await readLibraryForVectorOperation(() =>
-    readArticleSnapshot(authorization, { signal }),
-  );
-  const liveIds = new Set(snapshot.articles.map(({ id }) => id));
-  const sources = new Map(
-    snapshot.articles
-      .filter(
-        ({ id }) => input.articleId === undefined || id === input.articleId,
-      )
-      .map((source) => [
-        source.id,
-        { source, fingerprint: sourceFingerprint(source) },
-      ]),
+  const sources = new Map<
+    string,
+    { source: ArticleSource; fingerprint: string }
+  >();
+  let hasStale = false;
+  // 仅投影已建索引的文章；每批最多 256 个 ID，查询时不占写队列。
+  await readLibraryForVectorOperation(() =>
+    withSyncReader(authorization, async (tx, owner) => {
+      if (owner !== userId) throw new LibraryError('FORBIDDEN');
+      let after = '';
+      for (;;) {
+        active(signal);
+        const rows = await tx
+          .select({
+            id: aiVectorIndex.documentId,
+            version: aiVectorIndex.sourceVersion,
+          })
+          .from(aiVectorIndex)
+          .where(
+            and(
+              eq(aiVectorIndex.userId, owner),
+              eq(aiVectorIndex.state, 'ready'),
+              eq(aiVectorIndex.indexVersion, indexVersion),
+              gt(aiVectorIndex.chunkCount, 0),
+              input.articleId === undefined
+                ? gt(aiVectorIndex.documentId, after)
+                : eq(aiVectorIndex.documentId, input.articleId),
+            ),
+          )
+          .orderBy(aiVectorIndex.documentId)
+          .limit(256);
+        if (!rows.length) break;
+        const versions = new Map(rows.map((r) => [r.id, r.version]));
+        const batch = await sourcesInSnapshot(tx, owner, [...versions.keys()]);
+        if (batch.length !== rows.length) hasStale = true;
+        for (const source of batch) {
+          const fingerprint = sourceFingerprint(source);
+          if (versions.get(source.id) === fingerprint)
+            sources.set(source.id, { source, fingerprint });
+        }
+        if (rows.length < 256 || input.articleId !== undefined) break;
+        after = rows[rows.length - 1]?.id ?? '';
+      }
+    }),
   );
   const chargedUnits =
     input.billing === 'generation' ? 0 : countAiCharacters(input.query);
   const key = `vector:query:${input.requestId ?? randomUUID()}`;
-  const loadPrepared = async (executor: SqliteExecutor) => {
-    const rows = await executor
-      .select()
-      .from(aiVectorIndex)
-      .where(
-        and(
-          eq(aiVectorIndex.userId, userId),
-          eq(aiVectorIndex.state, 'ready'),
-          eq(aiVectorIndex.indexVersion, indexVersion),
-        ),
-      );
-    const hasStale = rows.some((row) => !liveIds.has(row.documentId));
-    const candidates = rows.filter(
-      (row) =>
-        row.chunkCount > 0 &&
-        sources.get(row.documentId)?.fingerprint === row.sourceVersion,
-    );
-    if (!candidates.length) return { prepared: undefined, hasStale };
-    const available = await providers(executor);
-    return {
-      prepared: {
-        ids: candidates.map(({ documentId }) => documentId),
-        available,
-      },
-      hasStale,
-    };
-  };
-  const { prepared, hasStale } = chargedUnits
-    ? await withVerifiedOwner(authorization, userId, signal, async (tx) => {
-        const state = await loadPrepared(tx);
-        if (state.prepared)
+  const prepared = !sources.size
+    ? undefined
+    : chargedUnits
+      ? await withVerifiedOwner(authorization, userId, signal, async (tx) => {
+          const available = await providers(tx);
           await reserve(tx, userId, key, chargedUnits, 'embedding_query');
-        return state;
-      })
-    : await readDatabase(db, (ro) => loadPrepared(ro));
+          return available;
+        })
+      : await readDatabase(db, providers);
   let reserved = Boolean(prepared && chargedUnits);
   let accepted = false;
   try {
     const evidence: Evidence[] = [];
+    const used = new Map<string, ArticleSource>();
     if (prepared) {
       const vector = (
         await embed(
-          prepared.available,
+          prepared,
           [
             `Instruct: Given a search query, retrieve relevant passages from the user's reading library\nQuery:${input.query}`,
           ],
@@ -764,7 +574,7 @@ export async function retrieveLibraryEvidence(
           },
         )
       )[0];
-      await assertCurrent(authorization, snapshot.version, signal);
+      active(signal);
       const score = sql<number>`1 - vector_distance_cos(${vectorDocument.embedding}, ${encode(vector)})`;
       // 重型向量相似度全表扫描走 WAL 只读通道，避免阻塞单并发写队列。
       const matches = await readDatabase(db, (ro) =>
@@ -788,7 +598,7 @@ export async function retrieveLibraryEvidence(
           .where(
             and(
               eq(vectorDocument.userId, userId),
-              inArray(vectorDocument.documentId, prepared.ids),
+              sql`${vectorDocument.documentId} in (select value from json_each(${JSON.stringify([...sources.keys()])}))`,
             ),
           )
           .orderBy(
@@ -807,7 +617,11 @@ export async function retrieveLibraryEvidence(
         )
           selected.set(articleId, entry.source);
       }
+      if (!selected.size) throw new VectorError('VECTOR_SOURCE_CHANGED');
       if (selected.size) {
+        await withSyncReader(authorization, (tx, owner) =>
+          assertCurrent(tx, owner, [...selected.values()]),
+        );
         const bodies = await readLibraryForVectorOperation(() =>
           readArticleBodies(authorization, [...selected.values()], {
             signal,
@@ -837,6 +651,7 @@ export async function retrieveLibraryEvidence(
           const title = takeCodePoints(source.title, evidenceTitleLimit);
           if (remaining <= title.count) break;
           const passage = takeCodePoints(text, remaining - title.count);
+          used.set(articleId, source);
           evidence.push({
             articleId,
             chunkId,
@@ -849,18 +664,20 @@ export async function retrieveLibraryEvidence(
         }
       }
     }
-    await assertCurrent(authorization, snapshot.version, signal);
     const shouldPrune = hasStale && !hasActiveUserUpdates(userId);
-    if (reserved || shouldPrune || !input.verifiedUserId) {
+    if (reserved || shouldPrune || !input.verifiedUserId || used.size) {
       await withVerifiedOwner(authorization, userId, signal, async (tx) => {
+        await assertCurrent(tx, userId, [...used.values()]);
         if (shouldPrune && !hasActiveUserUpdates(userId))
-          await pruneDeleted(tx, userId, snapshot.articles);
+          await pruneDeleted(tx, userId);
         if (reserved) await finish(tx, userId, key, 'settle');
       });
     }
     reserved = false;
+    input.onSources?.([...used.values()]);
     return { evidence, chargedUnits: prepared ? chargedUnits : 0 };
   } finally {
+    durations.vectorQuery.record(start);
     if (reserved) {
       const charge =
         client?.aborted && signal.reason === client.reason && accepted;
@@ -868,7 +685,9 @@ export async function retrieveLibraryEvidence(
         .transaction((tx) =>
           finish(tx, userId, key, charge ? 'settle' : 'release'),
         )
-        .catch(() => {});
+        .catch(() => {
+          counts.settlementErrors++;
+        });
     }
   }
 }

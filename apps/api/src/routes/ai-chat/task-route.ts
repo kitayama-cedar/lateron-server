@@ -1,6 +1,7 @@
 import { Elysia, t } from 'elysia';
 import { encode } from 'eventsource-encoder';
 import { errorResponseModel } from '../../libs/error-model';
+import { counts, durations } from '../../libs/metrics';
 import { publicErrorResponse } from '../../plugins/error-response';
 import { membershipFailure } from '../memberships/access';
 import {
@@ -18,6 +19,7 @@ function streamTask(
   client: AbortSignal,
 ) {
   const cancel = new AbortController();
+  const start = performance.now();
   const signal = AbortSignal.any([client, cancel.signal]);
   const ready = Promise.withResolvers<Response>();
   let outputStarted = false;
@@ -32,6 +34,7 @@ function streamTask(
       };
       finished = runTask(authorization, body, signal, (text) => {
         if (!outputStarted) {
+          durations.aiFirstText.record(start);
           outputStarted = true;
           ready.resolve(
             new Response(stream, {
@@ -47,6 +50,12 @@ function streamTask(
       })
         .then((receipt) => emit('done', receipt))
         .catch((error: unknown) => {
+          counts.aiFailed++;
+          if (
+            error instanceof TaskError &&
+            error.code === 'AI_SETTLEMENT_UNCONFIRMED'
+          )
+            counts.settlementErrors++;
           if (!outputStarted) ready.reject(error);
           else {
             const code =
@@ -55,6 +64,7 @@ function streamTask(
           }
         })
         .finally(() => {
+          durations.aiTask.record(start);
           if (!cancel.signal.aborted) controller.close();
         });
     },

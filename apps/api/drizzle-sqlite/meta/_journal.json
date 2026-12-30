@@ -162,6 +162,27 @@
       "when": 1798388426813,
       "tag": "0022_site_notice",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1798553846146,
+      "tag": "0023_library_trash",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1798640667849,
+      "tag": "0024_library_references",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1798641707377,
+      "tag": "0025_library_changes",
+      "breakpoints": true
     }
   ]
 }

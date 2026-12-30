@@ -9,7 +9,7 @@ import type {
   VectorConfig,
   VectorDraft,
 } from "../../../api/src/routes/vectors/model"
-import { api, dateTime } from "@/lib/api"
+import { ApiError, api, dateTime } from "@/lib/api"
 import {
   Badge,
   ConfirmAction,
@@ -20,12 +20,20 @@ import {
 import { Button } from "./ui/button"
 
 type Row = VectorConfig["providers"][number]
+type Config = VectorConfig | ProviderConfig
+
+function isAiConfig(config: Config): config is ProviderConfig {
+  return "model" in config
+}
 
 export function ProviderSettingsPage({ ai }: { ai: boolean }) {
   const endpoint = ai ? "/ai-providers" : "/vector-providers"
   const queryKey = [endpoint]
   const client = useQueryClient()
   const [edited, setEdited] = useState<Row[]>()
+  const [base, setBase] = useState<Config>()
+  const [needsReview, setNeedsReview] = useState(false)
+  const [latest, setLatest] = useState<Config>()
   const [reset, setReset] = useState(0)
   const [draft, setDraft] = useState<VectorDraft | ProviderDraft>()
   const [model, setModel] = useState<string>()
@@ -39,7 +47,7 @@ export function ProviderSettingsPage({ ai }: { ai: boolean }) {
     staleTime: 0,
     refetchInterval: 30000,
   })
-  const data = query.data
+  const data = base ?? query.data
   if (!data)
     return (
       <QueryState
@@ -49,12 +57,18 @@ export function ProviderSettingsPage({ ai }: { ai: boolean }) {
       />
     )
   const rows: Row[] = edited ?? data.providers
-  const settings = "model" in data ? data : undefined
+  const settings = isAiConfig(data) ? data : undefined
   const selectedModel = model ?? settings?.model ?? ""
   const revision = data.revision
   function edit(next: Row[]) {
+    setBase(data)
     setEdited(next)
     setNotice("")
+  }
+  async function readLatest() {
+    setLatest(undefined)
+    const result = await query.refetch()
+    if (result.isSuccess) setLatest(result.data)
   }
   function move(i: number, step: number) {
     const next = [...rows]
@@ -64,6 +78,8 @@ export function ProviderSettingsPage({ ai }: { ai: boolean }) {
   }
   function review(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (needsReview && !latest) return
+    const saveRevision = latest?.revision ?? revision
     const form = new FormData(event.currentTarget)
     const providers = rows.map((row, i) => {
       const field = (key: string) =>
@@ -103,7 +119,7 @@ export function ProviderSettingsPage({ ai }: { ai: boolean }) {
       )
         return setNotice("站点模型必须与统一模型一致，可添加命名空间前缀。")
       setDraft({
-        revision,
+        revision: saveRevision,
         enabled,
         model: selectedModel.trim(),
         providers,
@@ -111,8 +127,7 @@ export function ProviderSettingsPage({ ai }: { ai: boolean }) {
         maxOutput: Number(form.get("maxOutput")),
         concurrency: Number(form.get("concurrency")),
       })
-    } else
-      setDraft({ revision, providers })
+    } else setDraft({ revision: saveRevision, providers })
   }
   async function check(row: Row) {
     setTesting(row.id)
@@ -154,10 +169,49 @@ export function ProviderSettingsPage({ ai }: { ai: boolean }) {
           </Badge>
         }
       />
+      {needsReview && (
+        <section
+          className="data-panel mb-4 space-y-2 p-4"
+          aria-label="核对服务器配置"
+        >
+          <h2>核对服务器配置</h2>
+          <p>
+            保存发生冲突或结果尚未确认。请核对当前版本后再决定是否整体替换，或撤销草稿采用服务器配置。
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={query.isFetching}
+            onClick={() => void readLatest()}
+          >
+            读取最新配置
+          </Button>
+          {latest && (
+            <div className="space-y-1 text-sm break-all">
+              <p>
+                服务器修订 {latest.revision} · {latest.providers.length} 个站点
+              </p>
+              {"model" in latest && (
+                <p>
+                  {latest.enabled ? "开启" : "关闭"} · 模型{" "}
+                  {latest.model ?? "未设置"} · 输入 {latest.maxInput} 字 · 输出{" "}
+                  {latest.maxOutput} 字 · 并发 {latest.concurrency}
+                </p>
+              )}
+              {latest.providers.map((p) => (
+                <p key={p.id}>
+                  {p.priority}. {p.name} · {p.enabled ? "启用" : "停用"} ·{" "}
+                  {p.baseUrl} · {p.model} · {p.timeoutMs} ms
+                </p>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
       <form
         autoComplete="off"
         onSubmit={review}
-        onChange={() => {
+        onChangeCapture={() => {
           if (!edited) edit(rows)
         }}
       >
@@ -232,12 +286,14 @@ export function ProviderSettingsPage({ ai }: { ai: boolean }) {
                     />
                   </Field>
                   <p className="full-width text-xs leading-6 text-muted-foreground">
-                    每 500 个非空白 Unicode 码点折合 1 点。首字前可按顺序切换站点，输出后中断不再切换。
+                    每 500 个非空白 Unicode 码点折合 1
+                    点。认证或限流等明确拒绝可切换站点，超时或断流会结束本次生成。
                   </p>
                 </>
               ) : (
                 <p className="full-width text-xs leading-6 text-muted-foreground">
-                  每 500 个非空白 Unicode 码点折合 1 点。按列表顺序调用启用的站点；失败释放预留。
+                  每 500 个非空白 Unicode 码点折合 1
+                  点。索引失败释放预留；客户端取消时，按上游已确认的批次结算。
                 </p>
               )}
             </div>
@@ -280,7 +336,9 @@ export function ProviderSettingsPage({ ai }: { ai: boolean }) {
             const cooling =
               row.cooldownUntil &&
               Date.parse(row.cooldownUntil) > query.dataUpdatedAt
-            const saved = data.providers.find((p) => p.id === row.id)
+            const saved = (latest ?? data).providers.find(
+              (p) => p.id === row.id
+            )
             return (
               <section className="data-panel mb-4" key={row.id}>
                 <div className="panel-heading flex-wrap">
@@ -434,8 +492,11 @@ export function ProviderSettingsPage({ ai }: { ai: boolean }) {
           <Button
             type="button"
             variant="outline"
-            disabled={!edited}
+            disabled={!edited || query.isFetching}
             onClick={() => {
+              setBase(undefined)
+              setLatest(undefined)
+              setNeedsReview(false)
               setEdited(undefined)
               setModel(undefined)
               setNotice("")
@@ -448,13 +509,14 @@ export function ProviderSettingsPage({ ai }: { ai: boolean }) {
             type="submit"
             disabled={
               !edited ||
+              (needsReview && !latest) ||
               !!draft ||
               !!testing ||
               query.isFetching ||
               !!query.error
             }
           >
-            保存配置
+            {latest ? `用草稿替换修订 ${latest.revision}` : "保存配置"}
           </Button>
         </div>
       </form>
@@ -475,16 +537,34 @@ export function ProviderSettingsPage({ ai }: { ai: boolean }) {
             }未列出的原站点会被删除。`,
             label: "确认保存",
             run: async () => {
-              const saved = await api<VectorConfig | ProviderConfig>(endpoint, {
-                method: "PUT",
-                body: draft,
-              })
+              let saved: Config
+              try {
+                saved = await api<Config>(endpoint, {
+                  method: "PUT",
+                  body: draft,
+                })
+              } catch (error) {
+                if (
+                  error instanceof ApiError &&
+                  (error.status === 409 ||
+                    error.status === 0 ||
+                    error.status >= 500)
+                ) {
+                  setNeedsReview(true)
+                  setDraft(undefined)
+                  await readLatest()
+                }
+                throw error
+              }
               client.setQueryData(queryKey, saved)
               void client.invalidateQueries({ queryKey: ["audit"] })
             },
           }}
           onClose={() => setDraft(undefined)}
           onSuccess={() => {
+            setBase(undefined)
+            setLatest(undefined)
+            setNeedsReview(false)
             setEdited(undefined)
             setModel(undefined)
             setNotice(ai ? "AI 生成配置已保存" : "向量配置已保存")

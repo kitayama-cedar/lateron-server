@@ -44,6 +44,7 @@ const MAX_AGG_KEYS = new Set<keyof MonitorMetricPoint>([
   'dbWriteMaxMs',
   'sseActive',
   'sseRatio',
+  'syncSamples',
 ]);
 
 const INT_KEYS = new Set<keyof MonitorMetricPoint>([
@@ -138,6 +139,7 @@ function normalizePoint(
     http1m502: Math.trunc(num(raw.http1m502)),
     http1m5xx: Math.trunc(num(raw.http1m5xx)),
     sseActive: Math.trunc(num(raw.sseActive)),
+    syncSamples: Math.trunc(num(raw.syncSamples)),
     sseMaxGlobal: Math.trunc(num(raw.sseMaxGlobal)),
     sseRatio: num(raw.sseRatio),
     dbWriteCount: Math.trunc(num(raw.dbWriteCount)),

@@ -29,6 +29,14 @@ beforeAll(async () => {
 });
 
 it('同步操作标识明确方向，请求不再声明无效 writer', () => {
+  expect(paths[`${prefix}/changes`]?.post?.operationId).toBe(
+    'getLibraryChanges',
+  );
+  for (const path of ['changes', 'exchange', 'page', 'body/get', 'body/put']) {
+    expect(
+      JSON.stringify(paths[`${prefix}/${path}`]?.post?.responses[503]),
+    ).toContain('SERVICE_BUSY');
+  }
   expect(paths[`${prefix}/access`]?.get?.operationId).toBe(
     'getLibrarySyncAccess',
   );
@@ -74,6 +82,7 @@ it('完整快照、版本未变与写入回执是三个独立分支，公开全�
     'note',
     'position',
     'qa',
+    'sentences',
   ]);
   expect(article?.required).toEqual(['entry', 'content', 'marks']);
   const entry = article?.properties?.entry;
@@ -116,6 +125,15 @@ it('完整快照、版本未变与写入回执是三个独立分支，公开全�
   ]);
   expect(mark?.properties?.has_highlight?.enum).toEqual([0, 1]);
   expect(mark?.properties?.created_at?.description).toContain('秒');
+  expect(article?.properties?.sentences?.items?.required).toEqual([
+    'id',
+    'startMs',
+    'endMs',
+    'text',
+    'sourceUrl',
+    'translation',
+    'note',
+  ]);
   const qa = article?.properties?.qa?.items;
   expect(qa?.required).toEqual([
     'id',

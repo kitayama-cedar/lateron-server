@@ -11,6 +11,7 @@ import {
   aiWalletRequest,
 } from '../../db/sqlite/schema';
 import { countAiCharacters } from '../../libs/ai-character-units';
+import { counts } from '../../libs/metrics';
 import { keys, updateHealth } from '../ai-providers/service';
 import { streamCompletion, UpstreamError } from '../ai-providers/upstream';
 import { withAiOwner } from '../ai-wallet/owner';
@@ -23,9 +24,10 @@ import {
 } from '../ai-wallet/service';
 import { LibraryError } from '../library/errors';
 import {
-  isArticleSnapshotCurrent,
+  type ArticleSource,
   readArticleBodies,
   readArticleSnapshot,
+  sourcesCurrent,
 } from '../library/read';
 import {
   consumeMembershipLimit,
@@ -72,9 +74,11 @@ async function readInput(
       question,
       targetLanguage,
       evidence: [],
+      sources: [] as ArticleSource[],
       limitedCoverage: false,
     };
   if (body.task === 'library_qa' || body.task === 'library_summary') {
+    let sources: ArticleSource[] = [];
     const result = await retrieveLibraryEvidence(
       authorization,
       {
@@ -84,6 +88,9 @@ async function readInput(
             : '主要主题、核心论点、代表性发现和结论',
         billing: 'generation',
         verifiedUserId: ownerId,
+        onSources: (value) => {
+          sources = value;
+        },
         ...(onQueryAccepted ? { onQueryAccepted } : {}),
       },
       signal,
@@ -117,24 +124,19 @@ async function readInput(
         title,
         excerpt: text,
       })),
+      sources,
       limitedCoverage: true,
     };
   }
   const articleId = body.articleId;
   const { articles, bodies } = await (async () => {
     const options = { signal };
-    const snapshot = await readArticleSnapshot(authorization, options);
-    const selected = snapshot.articles.filter(({ id }) => id === articleId);
+    const { articles: selected } = await readArticleSnapshot(authorization, {
+      ...options,
+      articleId,
+    });
     if (!selected.length) throw new TaskError('AI_EVIDENCE_NOT_FOUND');
     const bodies = await readArticleBodies(authorization, selected, options);
-    if (
-      !(await isArticleSnapshotCurrent(
-        authorization,
-        snapshot.version,
-        options,
-      ))
-    )
-      throw new TaskError('AI_UNAVAILABLE');
     return { articles: selected, bodies };
   })().catch((error) => {
     if (error instanceof LibraryError || error instanceof TaskError)
@@ -159,6 +161,7 @@ async function readInput(
     question,
     targetLanguage,
     evidence,
+    sources: articles,
     limitedCoverage: [...bodies.values()].some(
       (markdown) => markdown.length > maxExcerpt,
     ),
@@ -202,11 +205,16 @@ async function generate(
       return { outputUnits: result.outputUnits, truncated: result.truncated };
     } catch (error) {
       signal.throwIfAborted();
+      counts.providerFailures++;
       const action = error instanceof UpstreamError ? error.action : 'pause';
       if (action === 'invalid') throw new TaskError('AI_UNAVAILABLE');
-      await updateHealth(row.id, revision, action).catch(() => {});
-      // 已收到正文后不切换供应商，失败释放整笔预留。
-      if (hasOutput) break;
+      await updateHealth(
+        row.id,
+        revision,
+        action === 'uncertain' ? 'cooldown' : action,
+      ).catch(() => {});
+      // 已发出的请求可能在超时或断流后继续计费，即使还没有首字也不重发。
+      if (action === 'uncertain' || hasOutput) break;
     }
   }
   throw new TaskError('AI_UNAVAILABLE');
@@ -381,6 +389,8 @@ export async function runTask(
       signal.throwIfAborted();
       if (actor.id !== ownerId) throw new TaskError('AI_UNAVAILABLE');
       requireActive(await walletEligibility(tx, ownerId, new Date()));
+      if (!(await sourcesCurrent(tx, ownerId, input.sources)))
+        throw new TaskError('AI_UNAVAILABLE');
     });
     const system = `${taskSafetyRules}\nTask: ${body.task}. ${taskPurpose[body.task]}\nTask-specific guidance (subordinate to the rules above):\n${job.template}${input.evidence.length ? '\nUse only the provided evidence for factual claims. If evidence is insufficient or coverage is limited, say so. Cite sources only as [number] using the supplied numbers.' : ''}`;
     const normalizer = input.evidence.length
@@ -407,7 +417,10 @@ export async function runTask(
       job.revision,
       system,
       JSON.stringify({
-        ...input,
+        text: input.text,
+        question: input.question,
+        targetLanguage: input.targetLanguage,
+        limitedCoverage: input.limitedCoverage,
         evidence: input.evidence.map(({ title, excerpt }, index) => ({
           number: index + 1,
           title,
@@ -435,6 +448,8 @@ export async function runTask(
         signal.throwIfAborted();
         if (actor.id !== ownerId) throw new TaskError('AI_UNAVAILABLE');
         requireActive(await walletEligibility(tx, ownerId, now));
+        if (!(await sourcesCurrent(tx, ownerId, input.sources)))
+          throw new TaskError('AI_UNAVAILABLE');
         return finishWalletRequestInTransaction(
           tx,
           ownerId,

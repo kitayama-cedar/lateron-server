@@ -1,8 +1,56 @@
 import { t } from 'elysia';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
+import { db } from '../src/db/sqlite/runtime';
+import { SqliteStoreError } from '../src/db/sqlite/store';
 
 describe('API 存活检查与错误边界', () => {
+  it('就绪检查感知库故障，存活检查仍可用', async () => {
+    const app = createApp();
+    const read = vi
+      .spyOn(db, 'read')
+      .mockRejectedValueOnce(new Error('private'))
+      .mockResolvedValueOnce([]);
+    try {
+      const res = await app.handle('/ready');
+      expect(res.status).toBe(503);
+      expect(await res.text()).not.toContain('private');
+      expect((await app.handle('/health')).status).toBe(200);
+      expect((await app.handle('/ready')).status).toBe(200);
+    } finally {
+      read.mockRestore();
+    }
+  });
+  it.each([
+    'SQLITE_QUEUE_FULL',
+    'SQLITE_WAIT_TIMEOUT',
+    'SQLITE_UNAVAILABLE',
+    'SQLITE_CANCELLED',
+    'SQLITE_TRANSACTION_FAILED',
+  ] as const)('同步繁忙和未知提交结果区别处理：%s', async (code) => {
+    const read = vi
+      .spyOn(db, 'read')
+      .mockRejectedValueOnce(new SqliteStoreError(code));
+    try {
+      const res = await createApp().handle(
+        new Request('http://localhost/api/v1/account/library/sync/access', {
+          headers: { authorization: 'Bearer test' },
+        }),
+      );
+      const busy = [
+        'SQLITE_QUEUE_FULL',
+        'SQLITE_WAIT_TIMEOUT',
+        'SQLITE_UNAVAILABLE',
+      ].includes(code);
+      expect(res.status).toBe(busy ? 503 : 500);
+      expect(res.headers.get('retry-after')).toBe(busy ? '1' : null);
+      expect(await res.json()).toMatchObject({
+        error: { code: busy ? 'SERVICE_BUSY' : 'INTERNAL_SERVER_ERROR' },
+      });
+    } finally {
+      read.mockRestore();
+    }
+  });
   it('GET /health 返回约定的 JSON', async () => {
     const response = await createApp().handle(
       new Request('http://localhost/health'),

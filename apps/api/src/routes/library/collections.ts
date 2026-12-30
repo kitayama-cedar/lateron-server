@@ -34,7 +34,7 @@ export function assign(
 
 export function categorize(
   c: StoredLibraryCollections,
-  op: Extract<LibraryOperation, { id: string }>,
+  op: Exclude<LibraryOperation, { entry: string }>,
 ) {
   const { id, time } = op;
   const folder = op.type.startsWith('folder');

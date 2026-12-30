@@ -82,6 +82,7 @@ export const monitorMetricPointOutput = z.object({
   http1m502: z.number(),
   http1m5xx: z.number(),
   sseActive: z.number(),
+  syncSamples: z.number(),
   sseMaxGlobal: z.number(),
   sseRatio: z.number(),
   dbWriteCount: z.number(),

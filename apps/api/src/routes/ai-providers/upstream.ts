@@ -21,7 +21,7 @@ const chunk = z.object({
 });
 const unavailable = () => new ProviderError('AI_PROVIDER_UNAVAILABLE');
 export class UpstreamError extends Error {
-  constructor(readonly action: 'invalid' | 'pause' | 'cooldown') {
+  constructor(readonly action: 'invalid' | 'pause' | 'cooldown' | 'uncertain') {
     super('上游调用失败。');
   }
 }
@@ -183,8 +183,11 @@ export async function streamCompletion(
       const status = res.statusCode ?? 0;
       if ([400, 413, 422].includes(status)) throw new UpstreamError('invalid');
       if ([401, 402, 403].includes(status)) throw new UpstreamError('pause');
-      if (status === 429 && (await quotaExhausted(res)))
-        throw new UpstreamError('pause');
+      if (status === 429)
+        throw new UpstreamError(
+          (await quotaExhausted(res)) ? 'pause' : 'cooldown',
+        );
+      if (status === 404 || status === 405) throw new UpstreamError('cooldown');
       if (
         res.statusCode !== 200 ||
         res.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !==
@@ -233,7 +236,7 @@ export async function streamCompletion(
     return result;
   } catch (error) {
     if (error instanceof UpstreamError) throw error;
-    throw new UpstreamError('cooldown');
+    throw new UpstreamError('uncertain');
   } finally {
     clearTimeout(timer);
     firstText.abort();

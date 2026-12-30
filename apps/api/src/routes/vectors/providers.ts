@@ -13,6 +13,7 @@ import {
   vectorSettings,
 } from '../../db/sqlite/schema';
 import { countAiCharacters } from '../../libs/ai-character-units';
+import { counts } from '../../libs/metrics';
 import { providerKeys } from '../../libs/provider-keys';
 import { consumeMembershipLimit } from '../memberships/access';
 import {
@@ -163,23 +164,31 @@ async function recordVectorAttempt(
     month: new Date(startedAt + 8 * 3600000).toISOString().slice(0, 7),
     calls: 1,
   };
-  await db.transaction((tx) =>
-    tx
-      .insert(vectorProviderUsage)
-      .values(values)
-      .onConflictDoUpdate({
-        target: [vectorProviderUsage.month, vectorProviderUsage.providerId],
-        set: {
-          name: values.name,
-          calls: sql`${vectorProviderUsage.calls} + 1`,
-          tests: sql`${vectorProviderUsage.tests} + ${values.tests}`,
-          failed: sql`${vectorProviderUsage.failed} + ${values.failed}`,
-          cancelled: sql`${vectorProviderUsage.cancelled} + ${values.cancelled}`,
-          inputCharacters: sql`${vectorProviderUsage.inputCharacters} + ${values.inputCharacters}`,
-          latencyMs: sql`${vectorProviderUsage.latencyMs} + ${values.latencyMs}`,
-        },
-      }),
-  );
+  await db
+    .transaction((tx) =>
+      tx
+        .insert(vectorProviderUsage)
+        .values(values)
+        .onConflictDoUpdate({
+          target: [vectorProviderUsage.month, vectorProviderUsage.providerId],
+          set: {
+            name: values.name,
+            calls: sql`${vectorProviderUsage.calls} + 1`,
+            tests: sql`${vectorProviderUsage.tests} + ${values.tests}`,
+            failed: sql`${vectorProviderUsage.failed} + ${values.failed}`,
+            cancelled: sql`${vectorProviderUsage.cancelled} + ${values.cancelled}`,
+            inputCharacters: sql`${vectorProviderUsage.inputCharacters} + ${values.inputCharacters}`,
+            latencyMs: sql`${vectorProviderUsage.latencyMs} + ${values.latencyMs}`,
+          },
+        }),
+    )
+    .catch(() => {
+      console.error(
+        '向量站点用量写入失败，请核对供应商账单。',
+        values.month,
+        values.providerId,
+      );
+    });
 }
 
 export function getVectorUsage(actor: ManagementInput, month: string) {
@@ -304,7 +313,7 @@ export async function embed(
           latencyMs: Date.now() - startedAt,
         },
         startedAt,
-      ).catch(() => {});
+      );
       return vectors;
     } catch (error) {
       const cancelled = signal.aborted;
@@ -319,8 +328,9 @@ export async function embed(
           latencyMs: Date.now() - startedAt,
         },
         startedAt,
-      ).catch(() => {});
+      );
       if (cancelled) break;
+      counts.providerFailures++;
       // 文本长度或批次限制由站点决定；单个输入被拒绝不应导致全站冷却。
       if (error instanceof VectorError && error.code === 'INVALID_REQUEST')
         continue;
@@ -329,6 +339,14 @@ export async function embed(
           ? 'pause'
           : 'cooldown';
       await updateHealth(row, healthState).catch(() => {});
+      // 请求可能已经计费，只有站点明确拒绝或本地密钥不可用才换站。
+      if (
+        !(error instanceof VectorUpstreamError) &&
+        !(
+          error instanceof VectorError && error.code === 'VECTOR_NOT_CONFIGURED'
+        )
+      )
+        break;
     }
   }
   throw new VectorError('VECTOR_UNAVAILABLE');
@@ -374,7 +392,7 @@ export async function testProvider(
         latencyMs: Date.now() - start,
       },
       start,
-    ).catch(() => {});
+    );
     throw new VectorError('VECTOR_UNAVAILABLE');
   }
   const latencyMs = Date.now() - start;
@@ -389,7 +407,7 @@ export async function testProvider(
       latencyMs,
     },
     start,
-  ).catch(() => {});
+  );
   await updateHealth(row, 'restore').catch(() => {});
   return { latencyMs, dimensions };
 }

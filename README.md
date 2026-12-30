@@ -30,6 +30,21 @@ API 使用 Bun 1.4.4；生产构建与运行不需要 Dart。测试创建临时�
 - `POST exchange` 用 `{reader:true,version?}` 补拉。版本相同只返回版本，否则返回全库元数据，正文独立下载。离线补传保留原编辑时间（微秒），同字段旧操作被忽略；设备时钟偏差会影响顺序。这不是 CRDT 合并。
 - `GET events` 建连立即发一次 `update` 唤醒补拉；事务提交后向同账号发 `update`，不携带业务数据。用 `x-folinel-sync-client` 跳过唯一匹配的发送连接。单实例进程内广播，每 25 秒复核会话并发送心跳，连接租约为 1 小时。每账号最多 16 条、全局 512 条活动 SSE，属于资源保护而非登录设备额度；连接满返回 429，不影响 HTTP 同步。
 
+### 收藏篇数、最近删除与大库同步
+
+Free 可保存 200 篇有效收藏，Pro 与 Pro+ 不限篇数。归档仍计一篇，同一篇刷新、编辑、分类不增加篇数。会员到期后保留全部收藏，超额时仍可读取、同步、编辑和删除。部署使用新增的显式迁移 `0023_library_trash`，走已有库的 `existing` 流程。迁移前已经删除的文章只有删除水位，无法补入回收站。
+
+以下接口位于 `/api/v1/account/library/sync`，使用本人 Bearer 和同步版本头。
+
+- `GET quota` 返回 `{data:{used,limit}}`，付费时 `limit` 为 null。新增或恢复将超过限额时返回 409 `LIBRARY_ARTICLE_LIMIT`。客户端应保留本地文章和待发操作，腾出名额或升级后再重试。
+- 删除后立即释放名额，从服务端接受删除时起保留 30 天。`POST trash` 以 `{}` 读取第一页，后续传 `{after:next}`。每项含文章 ID `entry`、标题、删除标识 `deletion` 和过期时间 `expiresAt`（Unix 毫秒）。到期即无法恢复，维护任务分批清理存储。
+- `POST exchange` 的 `operation` 新增 `restore` 和 `purge`。传 `{type,entry,deletion,time}`，原样使用列表中的删除标识，操作时间沿用微秒。恢复会重新检查名额并还原文章、批注和仍存在的分类。重新收藏回收站内同一文章也占一个名额，保留原有批注。彻底删除和自动清理均保留同步删除水位。
+- `POST page` 以 `{}` 开始分批补拉，返回版本、文章、文件夹、标签、归类关系及 `next`。传 `{cursor:next}` 继续，各页的同名数组依次合并，直到 `next` 为 null 再一次性应用。409 `SNAPSHOT_CHANGED` 表示拉取期间书库变动，应丢弃暂存页并重新开始。原 `exchange` 完整读取仍可用于小库；遇到 413 `SYNC_TOO_LARGE` 须切换到分页接口。
+- 可选 `POST changes` 传 `{version}`，使用已完整应用的本人书库版本。`data.reset=false` 时按 ID 覆盖 `articles`、移除 `deleted` 中的 ID，仅在返回 `collections` 时整体替换四组分类关系；这些修改和新 `version` 应同时保存，保留待上传的本地操作。重复变化按最后状态合并。每账号保留最近 1024 次变化及起始版本，版本未知、历史断档、合并超过 64 篇或存储元数据超过 8 MiB 时返回 `{data:{reset:true}}`，改用 `page` 从头读取。首次同步也用 `page`。先更新服务端，再按客户端逐步启用；现有 `exchange` 与 `page` 仍可用。
+- 同步遇到 503 `SERVICE_BUSY` 时按 `Retry-After` 秒数退避，重试应保留原操作与保存时间。遇到断网、超时或 500 时先补拉核对，再决定是否重试。AI、向量等计费请求不能自动换请求号重发；核对任务结果与钱包后再处理。
+
+已有库升级会依次应用 `0024_library_references`（回填活跃及回收站正文引用）、`0025_library_changes`（增量历史、阅读状态、文章统计）。升级需要扫描存量文章，请预留停服时间和磁盘空间。不要手工修改文章、引用或统计表。阅读位置与标记按需单独保存，在整篇编辑时合并；升级后旧版服务无法读取独立的阅读状态，不能直接切回旧代码。
+
 ## 后台文章管理
 
 文章管理只统计统一内容库，不区分原生、网页版或插件来源。所有客户端的收藏按同一文章 ID 聚合；「收藏记录」按账号展开。今日按上海自然日和首次收藏时间计算，删除记录不计入收藏；正文对象数和占用包含暂存、待回收对象。聚合行的大小为组内最大有效正文的字节数，有任一引用缺失即标记缺失。顶部统计不随筛选变化。
@@ -41,7 +56,7 @@ API 使用 Bun 1.4.4；生产构建与运行不需要 Dart。测试创建临时�
 
 - 客户端按源站和用户隔离本机数据库，本地编辑后用 HTTP 上传操作及补拉元数据；正文按本人引用独立上传／下载。Bearer 只放请求头，不放 URL；客户端不能选其它账号的内容库。
 - 所有客户端配套使用协议 v1 与同一操作／元数据定义，不再上传 CRDT 日志、版本向量或旧快照。相同文章与选区的划线共用稳定身份；想法、整篇笔记和阅读状态按保存时间处理，补传和重试不更新时间。AI 只同步已完成问答，草稿、失败内容与服务凭据不上传。
-- 每个前台客户端最多保留一条 SSE，手动同步复用健康连接。通知只用于唤醒 `exchange` 补拉，不能代替合并或确认正文已下载。断线或租约到期后重连并补拉；SSE 429 不影响账号及 HTTP 同步。
+- 每个前台客户端最多保留一条 SSE，手动同步复用健康连接。通知只用于唤醒 `changes` 或 `exchange` 补拉，不能代替合并或确认正文已下载。断线或租约到期后重连并补拉；SSE 429 不影响账号及 HTTP 同步。
 - 旧 `GET /api/v1/account/library/crdt-access`、`/api/v1/account/library/crdt/*`、`/api/v1/account/sync-notifications` 及其 `/stream` 均应返回 404，不保留兼容代理。旧独立内容库不迁入，新客户端不能继续调用这些路径。
 
 ## 部署
@@ -115,6 +130,19 @@ Bun 每分钟向 journald 输出一条 `sqlite_metrics` 聚合 JSON，可用 `jo
 
 按需通过 `deploy/install-maintenance.sh` 安装运维 timer 和 journald 限额；清理旧发布与异地备份脚本从当前发布目录加载。异地备份须另行配置目标及加密，不等于客户端 ZIP 备份。更新或回滚时保留有效备份与当前发布，并核对统一 SQLite 库和 Bun API 健康。
 
+### 健康检查与隔离压测
+
+`GET /health` 仅检查进程响应。主机回环地址 `http://127.0.0.1:8787/ready` 检查一秒内能否读取迁移表，失败返回 503 `NOT_READY`，无需向公网新增代理路径。Bun 每分钟向 journal 输出 `sqlite_metrics`。采集器读取 `lateron.service`，记录读写等待、事务延迟、SSE、HTTP、维护与 AI 聚合值；后台显示窗口内各分钟写入 P95 的最大值，缺失采样标注为「暂无采样」。
+
+在开发机根目录运行以下脚本。脚本仅创建临时库、回环 HTTP 和模拟上游；`sync`、`full` 的最后一个参数为混合负载秒数，最多 3600。`vectors` 会生成约 400 MiB 向量，需另留 SQLite 和 WAL 空间。
+
+```bash
+bun --no-env-file apps/api/tests/fixtures/unified-load.mjs storage
+bun --no-env-file apps/api/tests/fixtures/unified-load.mjs vectors
+BUN_CONFIG_MAX_HTTP_REQUESTS=700 bun --no-env-file apps/api/tests/fixtures/unified-load.mjs sync 120
+BUN_CONFIG_MAX_HTTP_REQUESTS=700 bun --no-env-file apps/api/tests/fixtures/unified-load.mjs full 10
+```
+
 ### 历史隔离压测
 
 `deploy/loadtest/night.py` 及 2026-12-22 的 [基准](deploy/loadtest/20261222-results.json)、[丢包](deploy/loadtest/20261222-loss-results.json)、[并发](deploy/loadtest/20261222-concurrency-results.json) 记录针对旧双服务架构，不是当前统一 Bun 版本的验收结果。旧压测入口尚需迁移，不能直接复跑或用历史容量、延迟宣称新架构已通过。当前验证先使用下文一次性本机 SQLite／Caddy 检查，不连接正式主机；正式全局 SSE 上限仍为 512。
@@ -143,7 +171,7 @@ Pro+ 生成与向量共用钱包，分类记账。月赠点按会员锚点对应
 - 官方任务：`POST /api/v1/account/ai/tasks` 使用本人 Bearer 和全新 UUID `requestId`。`translation` 传 `text`、`targetLanguage`；`summary` 传 `text`；`article_qa` 传 `articleId`、`question`；`article_summary` 只传 `articleId`；`library_qa` 和 `custom_question` 传 `question`；`library_summary` 不传正文。单篇任务读所选文章；全库任务只从现有索引检索有限证据，不自动建索引，没有有效证据时返回 `AI_EVIDENCE_NOT_FOUND`。覆盖有限时不得将结果当作整库结论。
 - 流式响应：开流前失败返回标准 JSON 错误；开流后为 `text/event-stream`，`delta` 提供 `text`，`done` 提供 `requestId`、`task`、`sources`、`truncated`、`limitedCoverage`、`chargedUnits`、`unitScale`，`error` 提供 `code`、`message`。文章与全库输出在编号引用校验后交付；只有 `done` 表示成功并完成结算。断流或取消，不把部分输出当成成功；通过钱包刷新余额，不自动重提可能已扣点的请求。
 - 新钱包：`GET /api/v1/account/ai/wallet` 读取本人赠点、购买点和预留；有效 Pro+ 可 `POST /api/v1/account/ai/wallet/redeem` 提交 `{ code }`，本人同码重试不重复入账。超管通过 `/api/v1/admin/ai-wallets/{userId}` 查余额与流水，向其 `/grants` 人工发放、向 `/reversals` 追加冲正（不能超过可确认未消费余额）。`GET/POST /api/v1/admin/ai-purchase-codes` 列出／发行点数码，`PATCH /api/v1/admin/ai-purchase-codes/{id}/disable` 停用未核销码；原文仅在发行时返回一次。这些接口不证明已经付款。
-- 管理接口统一 `/api/v1/admin/...`：AI 站点 `/ai-providers`、站点测试 `/ai-providers/{id}/test`、用量 `/ai-usage` 与成本 `/ai-usage/cost`、向量站点 `/vector-providers`。超管可 `GET /api/v1/admin/ai-prompts` 读取模板（初始 revision 为 0、模板为 `null`），用 `PUT` 与当前 `revision` 一起全量发布，冲突返回 409。七个任务键为 `translation`、`summary`、`article_qa`、`article_summary`、`library_qa`、`library_summary`、`custom_question`；审计仅记修订号和任务数，不记模板文本。
+- 管理接口统一 `/api/v1/admin/...`：AI 站点 `/ai-providers`、站点测试 `/ai-providers/{id}/test`、用量 `/ai-usage` 与成本 `/ai-usage/cost`、向量站点 `/vector-providers`。超管可 `GET /api/v1/admin/ai-prompts` 读取模板（初始 revision 为 0、模板为 `null`，管理界面自动预填七项默认提示词，可直接发布或编辑后发布），用 `PUT` 与当前 `revision` 一起全量发布，冲突返回 409。七个任务键为 `translation`、`summary`、`article_qa`、`article_summary`、`library_qa`、`library_summary`、`custom_question`；审计仅记修订号和任务数，不记模板文本。
 - 官方文章与向量通过本地 SQLite 快照读取本人统一内容库，每次重新复核基础 Bearer，不再调用 Dart 回环接口。仅投影必要元数据，正文须仍被本人当前文章引用；单篇最多 1,000,000 字节、一次合计最多 8,000,000 字节、清单最多 500 篇。哈希不匹配、缺失或超限时拒绝读取，调用上游前复核版本。
 - `AI_MONTHLY_GIFT_UNITS` 是唯一月赠点配置，单位为非空白码点，须为正安全整数（月赠点数乘以 500）；没有商业默认值。配置写入 API 环境文件并重启；生成与向量站点不单独设费率。`/api/v1/admin/ai-wallet-usage` 按上海自然月汇总 `generation`、`embedding_index`、`embedding_query`，与生成站点尝试次数及人工成本分开。
 - 供应商须为可信的 HTTPS 站点；超管写入的服务密钥由 `BETTER_AUTH_SECRET` 派生密钥加密，不回读。轮换认证密钥后须重新录入。站点测试不扣会员点数，但可能产生上游费用。

@@ -11,7 +11,7 @@ import { createCitationNormalizer } from '../src/routes/ai-chat/citations';
 import { assertTaskScope } from '../src/routes/ai-chat/task-scope';
 import { streamCompletion } from '../src/routes/ai-providers/upstream';
 import * as usage from '../src/routes/ai-providers/usage';
-import { chunksFor } from '../src/routes/vectors/service';
+import { chunksFor } from '../src/routes/vectors/chunks';
 
 afterEach(() => {
   vi.restoreAllMocks();

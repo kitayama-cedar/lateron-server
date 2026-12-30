@@ -1,7 +1,7 @@
 import { t, type UnwrapSchema } from 'elysia';
 
 export const bodyKeySchema = t.String({ pattern: '^p1:[a-f0-9]{64}$' });
-const libraryEntityIdSchema = t.String({
+export const libraryEntityIdSchema = t.String({
   minLength: 1,
   maxLength: 128,
   pattern: '^[A-Za-z0-9_-]+$',
@@ -39,6 +39,23 @@ const textBlockAnchorSchema = t.Object({
   start: blockOffsetSchema,
   end: blockOffsetSchema,
 });
+const millisecondsSchema = t.Integer({
+  minimum: 0,
+  maximum: Number.MAX_SAFE_INTEGER,
+});
+const sentenceFields = {
+  id: t.String({ format: 'uuid' }),
+  startMs: millisecondsSchema,
+  endMs: millisecondsSchema,
+  text: t.String({ minLength: 1, maxLength: 1_000_000, pattern: '\\S' }),
+  sourceUrl: t.String({
+    format: 'uri',
+    pattern: '^https://',
+    maxLength: 32768,
+  }),
+  translation: libraryTextSchema,
+  note: libraryTextSchema,
+};
 const qaSourceSchema = t.Object({ quote: t.String({ maxLength: 4000 }) });
 const operationFields = { time: editedMicrosSchema };
 const articleOperationFields = {
@@ -84,6 +101,11 @@ export const libraryOperationSchema = t.Union([
     refresh: t.Boolean(),
   }),
   t.Object({ ...articleOperationFields, type: t.Literal('delete') }),
+  t.Object({
+    ...articleOperationFields,
+    type: t.UnionEnum(['restore', 'purge']),
+    deletion: editedMicrosSchema,
+  }),
   t.Object({
     ...articleOperationFields,
     type: t.Literal('folder'),
@@ -134,6 +156,22 @@ export const libraryOperationSchema = t.Union([
     type: t.UnionEnum(['thought', 'writeThought']),
     text: libraryTextSchema,
   }),
+  t.Object(
+    {
+      ...articleOperationFields,
+      type: t.Literal('sentencePut'),
+      ...sentenceFields,
+    },
+    { additionalProperties: false },
+  ),
+  t.Object(
+    {
+      ...articleOperationFields,
+      type: t.Literal('sentenceDelete'),
+      id: sentenceFields.id,
+    },
+    { additionalProperties: false },
+  ),
   // 仅同步已完成的一问一答；流式草稿和服务凭据没有对应字段。
   t.Object(
     {
@@ -204,7 +242,8 @@ export const syncContentSchema = t.Object({
   entry_id: libraryEntityIdSchema,
   body_key: bodyKeySchema,
   result_json: t.String({
-    description: '统一 ParseResult JSON，包含 subtitleResult（已获取的字幕正文或 null）。',
+    description:
+      '统一 ParseResult JSON，包含 subtitleResult（已获取的字幕正文或 null）。',
   }),
 });
 export const syncAnnotationSchema = t.Object({
@@ -245,6 +284,7 @@ export const syncArticleSchema = t.Object({
   entry: syncEntrySchema,
   content: syncContentSchema,
   marks: t.Array(syncAnnotationSchema),
+  sentences: t.Optional(t.Array(t.Object(sentenceFields))),
   qa: t.Optional(t.Array(syncQaRoundSchema)),
   note: t.Optional(syncNoteSchema),
   position: t.Optional(syncPositionSchema),

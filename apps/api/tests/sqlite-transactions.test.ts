@@ -47,6 +47,31 @@ afterEach(async () => {
 });
 
 describe('SQLite 单实例事务队列与恢复', () => {
+  it('只读快照跨语句一致，写入可并行，异常后归还只读连接', async () => {
+    const store = await open();
+    const entered = gate(),
+      resume = gate();
+    const snapshot = store.read((ro) =>
+      ro.transaction(async (tx) => {
+        expect(await tx.select().from(user)).toHaveLength(0);
+        entered.release();
+        await resume.promise;
+        return tx.select().from(user);
+      }),
+    );
+    await Promise.race([entered.promise, snapshot]);
+    await store.transaction((tx) => tx.insert(user).values(row('new')));
+    resume.release();
+    expect(await snapshot).toHaveLength(0);
+    await expect(
+      store.read((ro) =>
+        ro.transaction((tx) => tx.insert(user).values(row('bad'))),
+      ),
+    ).rejects.toThrow();
+    expect(
+      await store.read((ro) => ro.transaction((tx) => tx.select().from(user))),
+    ).toHaveLength(1);
+  });
   it('FIFO 串行等待真实提交，后续读取看见之前的写入', async () => {
     const store = await open();
     const started = gate();
@@ -440,7 +465,7 @@ describe('SQLite 单实例事务队列与恢复', () => {
       await tx.run(sql`select * from missing_table_for_retire`);
     });
     const rejected = expect(first).rejects.toMatchObject({
-      code: 'SQLITE_UNAVAILABLE',
+      code: 'SQLITE_TRANSACTION_FAILED',
     });
     await started.promise;
     const callback = vi.fn();

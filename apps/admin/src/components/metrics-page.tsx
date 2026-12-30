@@ -45,7 +45,6 @@ const RANGE_OPTIONS: Array<{ value: MetricsRange; label: string }> = [
 
 const SERVICE_LABELS: Record<string, string> = {
   "lateron.service": "API 服务（Elysia / Bun）",
-  "lateron-crdt.service": "CRDT 同步服务（Dart）",
   "caddy.service": "Caddy 反向代理",
 }
 
@@ -147,7 +146,7 @@ function MetricTooltip({
           const key = String(entry.dataKey ?? idx)
           return (
             <div key={`${key}-${idx}`} className="metric-tooltip-row">
-              <span className="flex items-center gap-1.5 min-w-0">
+              <span className="flex min-w-0 items-center gap-1.5">
                 <span
                   className="inline-block size-2 shrink-0 rounded-full"
                   style={{
@@ -156,7 +155,7 @@ function MetricTooltip({
                 />
                 <span className="truncate">{String(entry.name ?? key)}</span>
               </span>
-              <strong className="mono tabular-nums shrink-0">
+              <strong className="mono shrink-0 tabular-nums">
                 {Number.isFinite(numVal) ? formatter(numVal, key) : "—"}
               </strong>
             </div>
@@ -253,11 +252,7 @@ export function MetricsPage() {
 
   const headerActions = (
     <div className="flex flex-wrap items-center gap-2">
-      <div
-        role="group"
-        aria-label="时间范围"
-        className="segmented-tabs"
-      >
+      <div role="group" aria-label="时间范围" className="segmented-tabs">
         {RANGE_OPTIONS.map((opt) => (
           <Button
             key={opt.value}
@@ -409,10 +404,7 @@ export function MetricsPage() {
 
       {/* 当前活动告警条 */}
       {latest.alerts.length > 0 && (
-        <section
-          className="error-banner m-0 grid gap-2"
-          role="alert"
-        >
+        <section className="error-banner m-0 grid gap-2" role="alert">
           <strong className="text-[13px]">
             当前存在 {latest.alerts.length} 条活动告警
           </strong>
@@ -463,9 +455,15 @@ export function MetricsPage() {
         />
         <KpiCard
           icon={<Activity size={16} />}
-          label="CRDT SSE 与写延迟"
-          value={`${p.sseActive} / ${p.sseMaxGlobal || 3500}`}
-          sub={`占比 ${(p.sseRatio * 100).toFixed(1)}% · SQLite P95 ${p.dbWriteP95Ms.toFixed(1)} ms / Max ${p.dbWriteMaxMs.toFixed(1)} ms`}
+          label="同步 SSE 与写延迟"
+          value={
+            p.syncSamples ? `${p.sseActive} / ${p.sseMaxGlobal}` : "暂无采样"
+          }
+          sub={
+            p.syncSamples
+              ? `占比 ${(p.sseRatio * 100).toFixed(1)}% · SQLite P95 ${p.dbWriteP95Ms.toFixed(1)} ms / Max ${p.dbWriteMaxMs.toFixed(1)} ms`
+              : "等待 Bun 同步指标"
+          }
           tone={sseTone}
         />
         <KpiCard
@@ -682,7 +680,7 @@ export function MetricsPage() {
         {/* 4. 核心服务内存对比 (RSS) */}
         <ChartCard
           title="核心服务内存占用对比（RSS）"
-          subtitle={`合计 ${formatBytes(p.apiRssBytes + p.crdtRssBytes + p.caddyRssBytes)}`}
+          subtitle={`合计 ${formatBytes(p.apiRssBytes + p.caddyRssBytes)}`}
         >
           <ResponsiveContainer width="100%" height="100%">
             <LineChart data={points}>
@@ -720,15 +718,6 @@ export function MetricsPage() {
               />
               <Line
                 type="monotone"
-                dataKey="crdtRssBytes"
-                name="CRDT (crdt_sync)"
-                stroke={CHART_COLORS.blue}
-                dot={false}
-                strokeWidth={2}
-                isAnimationActive={false}
-              />
-              <Line
-                type="monotone"
                 dataKey="caddyRssBytes"
                 name="Caddy"
                 stroke={CHART_COLORS.amber}
@@ -741,10 +730,7 @@ export function MetricsPage() {
         </ChartCard>
 
         {/* 5. 核心服务 CPU 占用对比 */}
-        <ChartCard
-          title="核心服务进程 CPU 对比（%）"
-          subtitle="单核 100% 基准"
-        >
+        <ChartCard title="核心服务进程 CPU 对比（%）" subtitle="单核 100% 基准">
           <ResponsiveContainer width="100%" height="100%">
             <LineChart data={points}>
               <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" />
@@ -775,15 +761,6 @@ export function MetricsPage() {
                 dataKey="apiCpuPercent"
                 name="API CPU"
                 stroke={CHART_COLORS.emerald}
-                dot={false}
-                strokeWidth={2}
-                isAnimationActive={false}
-              />
-              <Line
-                type="monotone"
-                dataKey="crdtCpuPercent"
-                name="CRDT CPU"
-                stroke={CHART_COLORS.blue}
                 dot={false}
                 strokeWidth={2}
                 isAnimationActive={false}
@@ -832,15 +809,6 @@ export function MetricsPage() {
                 dataKey="apiFdCount"
                 name="API FD"
                 stroke={CHART_COLORS.emerald}
-                dot={false}
-                strokeWidth={2}
-                isAnimationActive={false}
-              />
-              <Line
-                type="monotone"
-                dataKey="crdtFdCount"
-                name="CRDT FD"
-                stroke={CHART_COLORS.blue}
                 dot={false}
                 strokeWidth={2}
                 isAnimationActive={false}
@@ -1066,7 +1034,7 @@ export function MetricsPage() {
         {/* 10. SQLite 数据库与 WAL 体积 */}
         <ChartCard
           title="SQLite 主库与 WAL 体积"
-          subtitle={`内容库 ${formatBytes(p.libraryDbBytes)} · 账号库 ${formatBytes(p.accountDbBytes)}`}
+          subtitle={`统一库 ${formatBytes(p.accountDbBytes)} · WAL ${formatBytes(p.accountWalBytes)}`}
         >
           <ResponsiveContainer width="100%" height="100%">
             <LineChart data={points}>
@@ -1095,17 +1063,8 @@ export function MetricsPage() {
               <Legend wrapperStyle={LEGEND_STYLE} />
               <Line
                 type="monotone"
-                dataKey="libraryDbBytes"
-                name="内容库 (library.sqlite)"
-                stroke={CHART_COLORS.emerald}
-                dot={false}
-                strokeWidth={2}
-                isAnimationActive={false}
-              />
-              <Line
-                type="monotone"
                 dataKey="accountDbBytes"
-                name="账号库 (folinel.sqlite)"
+                name="统一库 (folinel.sqlite)"
                 stroke={CHART_COLORS.blue}
                 dot={false}
                 strokeWidth={2}
@@ -1113,18 +1072,8 @@ export function MetricsPage() {
               />
               <Line
                 type="monotone"
-                dataKey="libraryWalBytes"
-                name="内容库 WAL"
-                stroke={CHART_COLORS.amber}
-                dot={false}
-                strokeWidth={1.5}
-                strokeDasharray="3 3"
-                isAnimationActive={false}
-              />
-              <Line
-                type="monotone"
                 dataKey="accountWalBytes"
-                name="账号库 WAL"
+                name="统一库 WAL"
                 stroke={CHART_COLORS.violet}
                 dot={false}
                 strokeWidth={1.5}
@@ -1209,13 +1158,28 @@ export function MetricsPage() {
           </ResponsiveContainer>
         </ChartCard>
 
-        {/* 12. CRDT SSE 连接数与 SQLite 写延迟 */}
+        {/* 12. 同步 SSE 连接数与 SQLite 写延迟 */}
         <ChartCard
-          title="CRDT SSE 连接与 SQLite 写延迟"
-          subtitle={`慢写 ${p.dbWriteSlowCount} / 总写 ${p.dbWriteCount}`}
+          title="同步 SSE 连接与 SQLite 写延迟"
+          subtitle={
+            p.syncSamples
+              ? `慢写 ${p.dbWriteSlowCount} / 总写 ${p.dbWriteCount}`
+              : "暂无采样"
+          }
         >
           <ResponsiveContainer width="100%" height="100%">
-            <ComposedChart data={points}>
+            <ComposedChart
+              data={points.map((point) =>
+                point.syncSamples
+                  ? point
+                  : {
+                      ...point,
+                      sseActive: null,
+                      dbWriteP95Ms: null,
+                      dbWriteMaxMs: null,
+                    }
+              )}
+            >
               <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" />
               <XAxis
                 dataKey="ts"

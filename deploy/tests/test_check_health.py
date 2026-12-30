@@ -117,6 +117,23 @@ class CheckHealthTests(unittest.TestCase):
         self.assertEqual(parsed['dbWriteWindowP95Ms'], 150.0)
         self.assertEqual(parsed['dbWriteWindowMaxMs'], 600.0)
 
+    def test_bun_metrics_distinguish_missing_samples_and_idle(self):
+        self.assertEqual(monitor.parse_bun_metrics_lines(['invalid', '{"event":"sqlite_metrics"}']), {'samples': 0})
+        samples = [json.dumps({'event': 'sqlite_metrics', 'sseActive': active, 'sseMaxGlobal': 512,
+                               'dbWriteWindowP95Us': 250000, 'dbWriteWindowCount': 4,
+                               'dbReadWaitP95Us': 50, 'sseRejected': rejected,
+                               'sseClosed': {'slow': 7, 'private': 1}, 'latencyUs': {'http': {'p95': 80, 'private': 3}}})
+                   for active, rejected in [(100, 4), (0, 1)]]
+        result = monitor.parse_bun_metrics_lines(samples)
+        self.assertEqual(result['samples'], 2)
+        self.assertEqual(result['sseActive'], 0)
+        self.assertEqual(result['dbWriteWindowP95Ms'], 250)
+        self.assertEqual(result['dbReadWaitP95Us'], 50)
+        self.assertEqual(result['closed_slow'], 7)
+        self.assertEqual(result['http_p95'], 80)
+        self.assertNotIn('private', json.dumps(result))
+        self.assertEqual(result['sseRejectedDelta'], 1)
+
     def test_evaluate_health_ok_baseline(self):
         level, alerts = monitor.evaluate_health(*_healthy_inputs())
         self.assertEqual(level, 'ok')
@@ -136,6 +153,7 @@ class CheckHealthTests(unittest.TestCase):
             patch('sys.argv', ['check-health.py']),
             patch.object(monitor, 'read_caddy_log_window', return_value=caddy_log),
             patch.object(monitor, 'read_crdt_metrics_journal') as old_journal,
+            patch.object(monitor, 'read_bun_metrics_journal', return_value={'samples': 0}) as journal,
             patch.object(monitor, 'inspect_unit', side_effect=lambda unit: services[unit]) as units,
             patch.object(monitor, 'inspect_storage', return_value=storage) as files,
             patch.object(monitor, 'collect_system_telemetry', return_value=(telemetry, {})),
@@ -152,6 +170,7 @@ class CheckHealthTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in units.call_args_list], ['caddy.service', 'lateron.service'])
             files.assert_called_once_with('/var/lib/folinel', None, '/var/lib/folinel/folinel.sqlite')
             old_journal.assert_not_called()
+            journal.assert_called_once_with('lateron.service', monitor.DEFAULT_THRESHOLDS['window_seconds'])
 
     def test_unified_storage_does_not_double_count_or_probe_legacy_library(self):
         with tempfile.TemporaryDirectory() as directory:

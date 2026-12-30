@@ -1,22 +1,15 @@
 import { eq, or, type SQL, sql } from 'drizzle-orm';
 import type { SqliteExecutor } from '../../db/sqlite/client';
-import { libraryArticle, libraryBody, user } from '../../db/sqlite/schema';
+import { libraryBody, libraryStats, user } from '../../db/sqlite/schema';
 import { ArticleUnavailable, type Page, type Query } from './model';
 
 // 所有客户端共用账号 SQLite 库。只投影管理标量，正文、标题和笔记不进入结果。
 // 当前库没有公开条目；内容地址、运营清单和超级管理员身份都不授予公开权限。
 const libraryRows = sql`select a.id, a.owner_id as owner, 'private' as scope,
-  coalesce(json_extract(a.data,'$.entry.saved_at'),a.saved) as savedAt,
-  coalesce(json_extract(a.data,'$.entry.updated_at'),json_extract(a.data,'$.entry.saved_at'),a.saved) as updatedAt,
-  coalesce(json_extract(a.data,'$.entry.kind'),'other') as kind,
+  a.saved_at as savedAt,a.updated_at as updatedAt,a.kind,
   octet_length(b.markdown) as bytes,
-  coalesce(json_extract(a.data,'$.entry.is_read'),0) as isRead,
-  coalesce(json_extract(a.data,'$.entry.is_archived'),0) as archived,
-  coalesce(json_extract(a.data,'$.entry.is_starred'),0) as starred,
-  (select count(*) from json_each(a.data,'$.marks') m where json_extract(m.value,'$.has_highlight')=1) as highlights,
-  (coalesce(length(trim(json_extract(a.data,'$.note.body'))),0)>0) as notes
-  from ${libraryArticle} a left join ${libraryBody} b on a.owner_id=b.owner_id and a.body_key=b.key
-  where a.data is not null`;
+  a.is_read as isRead,a.archived,a.starred,a.highlights,a.notes
+  from ${libraryStats} a left join ${libraryBody} b on a.owner_id=b.owner_id and a.body_key=b.key`;
 
 type Result = {
   saveCount: number;
@@ -87,10 +80,11 @@ export async function articlePage(
     : sql`select null objects,null storedBytes`;
   // 同一快照计算全库指标与筛选结果，删除水位不是收藏，空页仍保留总数。
   const rows = await db.all<Result>(sql`
-    with entries as materialized (${libraryRows}),
+    with entries as not materialized (${libraryRows}),
     storage as (${storage}),
-    stats as (select count(*) saveCount,count(distinct owner) people,count(*)-count(bytes) missing,
-      count(*) filter(where date(savedAt,'unixepoch','+8 hours')=date('now','+8 hours')) today from entries),
+    stats as (select count(*) saveCount,count(distinct a.owner_id) people,count(*)-count(b.key) missing,
+      count(*) filter(where a.saved_at>=unixepoch('now','+8 hours','start of day','-8 hours') and a.saved_at<unixepoch('now','+8 hours','start of day','-8 hours','+1 day')) today
+      from ${libraryStats} a left join ${libraryBody} b on a.owner_id=b.owner_id and a.body_key=b.key),
     grouped as materialized (select id, ${records ? sql`owner` : sql`null`} as owner,
       min(scope) scope,min(kind) kind,min(savedAt) firstSaved,max(savedAt) lastSaved,max(updatedAt) updatedAt,
       count(distinct owner) collectors,count(*) saves,max(bytes) bytes,count(*)-count(bytes) missingCount,

@@ -124,6 +124,46 @@ const oldContentTables = () =>
     ),
   );
 
+it('升级 0023 时回填正文、旧划线、问答和回收站引用，保留删除水位', async () => {
+  await openPreviousVersion(23);
+  await store.transaction(async (tx) => {
+    await tx.run(
+      sql`insert into user(id,name,email) values ('owner','测试','owner@example.test')`,
+    );
+    await tx.run(
+      sql`insert into browser_article values ('owner','a',1,'one','{"marks":[{"body_key":"two"}],"qa":[{"body_key":"three"}]}'),('owner','b',2,null,null)`,
+    );
+    await tx.run(
+      sql`insert into browser_trash values ('owner','b',2,100,'four','{"marks":[{"body_key":"two"}]}','{}')`,
+    );
+  });
+  expect(await upgradeSqliteDatabase(path)).toBe(true);
+  await assertSqliteSchemaCurrent(store);
+  expect(
+    await store.transaction((tx) =>
+      tx.all(
+        sql`select body_key,trash from browser_reference order by body_key,trash`,
+      ),
+    ),
+  ).toEqual([
+    { body_key: 'four', trash: 1 },
+    { body_key: 'one', trash: 0 },
+    { body_key: 'three', trash: 0 },
+    { body_key: 'two', trash: 0 },
+    { body_key: 'two', trash: 1 },
+  ]);
+  expect(
+    await store.transaction((tx) =>
+      tx.all(sql`select saved from browser_article where data is null`),
+    ),
+  ).toEqual([{ saved: 2 }]);
+  expect(
+    await store.transaction((tx) =>
+      tx.all(sql`select id,body_key from browser_stats`),
+    ),
+  ).toEqual([{ id: 'a', body_key: 'one' }]);
+});
+
 it('0022 公告迁移保留既有官网配置、修订号和账号', async () => {
   await openPreviousVersion(21);
   await store.transaction(async (tx) => {
