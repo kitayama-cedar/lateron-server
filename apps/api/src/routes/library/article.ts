@@ -1,6 +1,7 @@
 import { v5 } from 'uuid';
 import { z } from 'zod';
 import { LibraryError } from './errors';
+import { normalizedVideoUrl, videoMetadataSchema } from './video';
 import type {
   LibraryOperation,
   SyncAnnotationDto,
@@ -52,6 +53,7 @@ const savedResult = z.object({
     .optional(),
   subtitles: z.array(subtitleTrack).optional(),
   subtitleResult: subtitleBody.nullable(),
+  video: videoMetadataSchema.optional(),
 });
 
 export function saveArticle(
@@ -76,6 +78,8 @@ export function saveArticle(
       !['https:', 'http:'].includes(source.protocol) ||
       source.username ||
       source.password ||
+      (metadata.video && (metadata.video.sourceUrl !== normalizedVideoUrl(op.url) ||
+        metadata.video.platform !== metadata.platform || metadata.type !== 'video')) ||
       (subtitle &&
         (subtitle.sourceUrl !== metadata.sourceUrl ||
           subtitle.platform !== metadata.platform))
@@ -132,7 +136,7 @@ export type ReadingState = Pick<StoredLibraryArticle, 'position' | 'times'> & {
 };
 export type ReadingOperation = Extract<
   LibraryOperation,
-  { type: 'position' | 'flag' }
+  { type: 'position' | 'videoPosition' | 'flag' }
 >;
 export function editReading(article: ReadingState, op: ReadingOperation) {
   const { times } = article;
@@ -141,6 +145,18 @@ export function editReading(article: ReadingState, op: ReadingOperation) {
       if (!newer(times, op.field, op.time)) return false;
       article.entry[op.field] = op.value ? 1 : 0;
       return true;
+    case 'videoPosition': {
+      if (op.positionMs > op.durationMs) throw new LibraryError('INVALID_REQUEST');
+      if (!newer(times, 'position', op.time)) return false;
+      article.position = {
+        entry_id: op.entry,
+        position_json: JSON.stringify({ version: 'lateron.video.position.v1',
+          positionMs: op.positionMs, durationMs: op.durationMs }),
+        progress: op.positionMs / op.durationMs,
+        updated_at: Math.floor(op.time / 1e6),
+      };
+      return true;
+    }
     case 'position': {
       if (!newer(times, 'position', op.time)) return false;
       const { block, text, fraction, progress } = op;
@@ -171,6 +187,7 @@ export function editArticle(
   switch (op.type) {
     case 'flag':
     case 'position':
+    case 'videoPosition':
       editReading(article, op);
       break;
     case 'note':
@@ -184,6 +201,10 @@ export function editArticle(
     case 'sentencePut':
     case 'sentenceDelete':
       editSentence(article, op);
+      break;
+    case 'videoWordPut':
+    case 'videoWordDelete':
+      editVideoWord(article, op);
       break;
     case 'qaPut':
     case 'qaDelete':
@@ -211,6 +232,7 @@ function editSentence(
   }
   if (!newer(article.times, `sentence:${op.id}`, op.time)) return;
   const sentences = article.sentences ?? [];
+  const prior = sentences.find(sentence => sentence.id === op.id);
   article.sentences = sentences.filter((sentence) => sentence.id !== op.id);
   if (op.type === 'sentencePut') {
     const { id, startMs, endMs, text, sourceUrl, translation, note } = op;
@@ -222,6 +244,29 @@ function editSentence(
       sourceUrl,
       translation,
       note,
+      ...(op.trackId !== undefined ? { trackId: op.trackId } : prior?.trackId !== undefined ? { trackId: prior.trackId } : {}),
+      ...(op.kind !== undefined ? { kind: op.kind } : prior?.kind !== undefined ? { kind: prior.kind } : {}),
+      ...(op.onBoard !== undefined ? { onBoard: op.onBoard } : prior?.onBoard !== undefined ? { onBoard: prior.onBoard } : {}),
+    });
+  }
+}
+
+function editVideoWord(
+  article: StoredLibraryArticle,
+  op: Extract<LibraryOperation, { type: 'videoWordPut' | 'videoWordDelete' }>,
+) {
+  if (op.type === 'videoWordPut' && (op.anchor.endMs <= op.anchor.startMs ||
+    !normalizedVideoUrl(op.sourceUrl) || normalizedVideoUrl(op.sourceUrl) !== normalizedVideoUrl(article.entry.canonical_url))) {
+    throw new LibraryError('INVALID_REQUEST');
+  }
+  if (!newer(article.times, `video-word:${op.id}`, op.time)) return;
+  article.videoWords = (article.videoWords ?? []).filter(word => word.id !== op.id);
+  if (op.type === 'videoWordPut') {
+    const { id, sourceUrl, word, meaning, anchor } = op;
+    article.videoWords.push({ id, sourceUrl, word, meaning, anchor,
+      ...(op.trackId !== undefined ? { trackId: op.trackId } : {}),
+      ...(op.translation !== undefined ? { translation: op.translation } : {}),
+      ...(op.onBoard !== undefined ? { onBoard: op.onBoard } : {}),
     });
   }
 }

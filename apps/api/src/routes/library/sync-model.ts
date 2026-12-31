@@ -55,6 +55,23 @@ const sentenceFields = {
   }),
   translation: libraryTextSchema,
   note: libraryTextSchema,
+  trackId: t.Optional(t.String({ maxLength: 256 })),
+  kind: t.Optional(t.UnionEnum(['quote', 'note'])),
+  onBoard: t.Optional(t.Boolean()),
+};
+const videoWordFields = {
+  id: t.String({ format: 'uuid' }),
+  sourceUrl: sentenceFields.sourceUrl,
+  trackId: t.Optional(t.String({ maxLength: 256 })),
+  word: t.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
+  meaning: t.String({ maxLength: 2000 }),
+  translation: t.Optional(t.String({ maxLength: 12000 })),
+  onBoard: t.Optional(t.Boolean()),
+  anchor: t.Object({
+    startMs: millisecondsSchema,
+    endMs: millisecondsSchema,
+    text: t.String({ minLength: 1, maxLength: 12000, pattern: '\\S' }),
+  }, { additionalProperties: false }),
 };
 const qaSourceSchema = t.Object({ quote: t.String({ maxLength: 4000 }) });
 const operationFields = { time: editedMicrosSchema };
@@ -172,6 +189,22 @@ export const libraryOperationSchema = t.Union([
     },
     { additionalProperties: false },
   ),
+  t.Object({
+    ...articleOperationFields,
+    type: t.Literal('videoWordPut'),
+    ...videoWordFields,
+  }, { additionalProperties: false }),
+  t.Object({
+    ...articleOperationFields,
+    type: t.Literal('videoWordDelete'),
+    id: videoWordFields.id,
+  }, { additionalProperties: false }),
+  t.Object({
+    ...articleOperationFields,
+    type: t.Literal('videoPosition'),
+    positionMs: millisecondsSchema,
+    durationMs: t.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+  }, { additionalProperties: false }),
   // 仅同步已完成的一问一答；流式草稿和服务凭据没有对应字段。
   t.Object(
     {
@@ -285,6 +318,7 @@ export const syncArticleSchema = t.Object({
   content: syncContentSchema,
   marks: t.Array(syncAnnotationSchema),
   sentences: t.Optional(t.Array(t.Object(sentenceFields))),
+  videoWords: t.Optional(t.Array(t.Object(videoWordFields))),
   qa: t.Optional(t.Array(syncQaRoundSchema)),
   note: t.Optional(syncNoteSchema),
   position: t.Optional(syncPositionSchema),

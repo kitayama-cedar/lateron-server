@@ -134,7 +134,7 @@ Bun 每分钟向 journald 输出一条 `sqlite_metrics` 聚合 JSON，可用 `jo
 
 `GET /health` 仅检查进程响应。主机回环地址 `http://127.0.0.1:8787/ready` 检查一秒内能否读取迁移表，失败返回 503 `NOT_READY`，无需向公网新增代理路径。Bun 每分钟向 journal 输出 `sqlite_metrics`。采集器读取 `lateron.service`，记录读写等待、事务延迟、SSE、HTTP、维护与 AI 聚合值；后台显示窗口内各分钟写入 P95 的最大值，缺失采样标注为「暂无采样」。
 
-在开发机根目录运行以下脚本。脚本仅创建临时库、回环 HTTP 和模拟上游；`sync`、`full` 的最后一个参数为混合负载秒数，最多 3600。`vectors` 会生成约 400 MiB 向量，需另留 SQLite 和 WAL 空间。
+在开发机根目录运行以下脚本。脚本仅创建临时库、回环 HTTP 和模拟上游；`sync`、`full` 的模式名之后依次为混合负载秒数（最多 3600）和可选 SSE 连接数（1–500）。指定连接数时只测试该档混合负载，例如 `sync 32 50`；省略时依次建连 100、300、500 条，在 500 条时运行混合负载。`vectors` 会生成约 400 MiB 向量，需另留 SQLite 和 WAL 空间。
 
 ```bash
 bun --no-env-file apps/api/tests/fixtures/unified-load.mjs storage

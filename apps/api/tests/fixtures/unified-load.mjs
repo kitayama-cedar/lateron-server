@@ -19,6 +19,12 @@ const dir = mkdtempSync(join(tmpdir(), 'lateron-bench-'));
 const file = join(dir, 'isolated.sqlite');
 const mode = process.argv[2] ?? 'sync';
 const duration = Number(process.argv[3] ?? 26);
+const connections =
+  process.argv[4] === undefined ? undefined : Number(process.argv[4]);
+assert.ok(
+  connections === undefined ||
+    (Number.isInteger(connections) && connections >= 1 && connections <= 500),
+);
 assert.ok(
   ['sync', 'full', 'vectors', 'storage'].includes(mode) &&
     Number.isInteger(duration) &&
@@ -263,12 +269,12 @@ async function sync(db) {
     deltaBytes: Buffer.byteLength(JSON.stringify(delta)),
   });
   let version = delta.version;
-  for (const n of [100, 300, 500]) {
+  for (const n of connections === undefined ? [100, 300, 500] : [connections]) {
     const streams = [];
     const t = performance.now();
     for (let i = 0; i < n; i += 10)
       await Promise.all(
-        Array.from({ length: 10 }, async (_, j) => {
+        Array.from({ length: Math.min(10, n - i) }, async (_, j) => {
           const r = await fetch(`${base()}events`, { headers: headers(i + j) });
           assert.equal(r.status, 200);
           const reader = r.body.getReader();
@@ -278,7 +284,7 @@ async function sync(db) {
       );
     assert.equal(libraryEventMetrics().sseActive, n);
     report('sse-open', { n, ms: ms(t) });
-    if (n === 500) {
+    if (connections !== undefined || n === 500) {
       db.takeWindow();
       takeMetrics();
       const start = performance.now();

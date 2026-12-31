@@ -209,7 +209,7 @@ export async function exchange(
 ): Promise<LibraryExchangeResponse> {
   if (
     'operation' in input &&
-    (input.operation.type === 'position' || input.operation.type === 'flag')
+    (input.operation.type === 'position' || input.operation.type === 'videoPosition' || input.operation.type === 'flag')
   ) {
     const op = input.operation;
     if (!(await updateReading(tx, owner, op))) return { changed: false };
